@@ -10,6 +10,17 @@ import {
   type CoverArt,
   type CoverSettings,
 } from './coverDesign'
+import {
+  KEEP_MS,
+  folderFor,
+  loadCloudFiles,
+  removeFiles,
+  removeResult,
+  saveSettings,
+  uploadOriginal,
+  uploadResult,
+  type CloudSettings,
+} from './cloudFiles'
 import { formatEgp } from './money'
 import type { PageTheme } from './pdfDesign'
 import {
@@ -50,6 +61,10 @@ type PdfItem = {
   id: string
   name: string
   file: File
+  /** When the file was first uploaded; it is kept online for 24 hours from then. */
+  uploadedAt: number
+  /** Pages of the uploaded PDF; `pages` becomes the designed page count once designed. */
+  sourcePages: number | null
   pages: number | null
   status: 'ready' | 'working' | 'done' | 'error'
   progress?: { done: number; total: number }
@@ -70,6 +85,13 @@ type PdfItem = {
   copies: number
   jobId?: string
   reading?: boolean
+  /** Background label of the designed result, for its file name. */
+  resultLabel?: string
+  /** Online copy: being uploaded, saved, or failed. Undefined while not connected. */
+  cloud?: 'uploading' | 'saved' | 'error'
+  cloudError?: string
+  /** The designed result is saved online too. */
+  resultOnline?: boolean
 }
 
 type CoverText = Pick<CoverSettings, 'kicker' | 'title' | 'subtitle' | 'topics'>
@@ -154,6 +176,56 @@ async function fetchBytes(url: string) {
 
 const loadEngine = () => import('./pdfDesign')
 
+const optionsKey = 'tayeh-design-options'
+
+type SavedOptions = {
+  theme: PageTheme
+  watermark: boolean
+  removeWhiteBox: boolean
+  coverOn: boolean
+  replaceFirst: boolean
+  cover: CoverSettings
+  useFigures: boolean
+  useHook: boolean
+}
+
+/** Design options are remembered on this computer, so files restored from online match them. */
+function loadOptions(): Partial<SavedOptions> {
+  try {
+    const raw = localStorage.getItem(optionsKey)
+    return raw ? (JSON.parse(raw) as Partial<SavedOptions>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function settingsOf(item: PdfItem): CloudSettings {
+  return {
+    id: item.id,
+    name: item.name,
+    fileName: item.file.name,
+    uploadedAt: item.uploadedAt,
+    sourcePages: item.sourcePages,
+    sides: item.sides,
+    copies: item.copies,
+    jobId: item.jobId,
+    coverText: item.coverText,
+    artSet: item.artSet,
+    result:
+      item.status === 'done' && item.resultOnline && item.pages && item.resultSize
+        ? { pages: item.pages, size: item.resultSize, label: item.resultLabel ?? 'Light' }
+        : undefined,
+  }
+}
+
+function keptUntil(uploadedAt: number) {
+  return new Date(uploadedAt + KEEP_MS).toLocaleString('en-GB', {
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
 export default function PageDesign({
   tab,
   onTab,
@@ -162,9 +234,10 @@ export default function PageDesign({
   onTab: (tab: AppTab) => void
 }) {
   const [items, setItems] = useState<PdfItem[]>([])
-  const [theme, setTheme] = useState<PageTheme>('light')
-  const [watermark, setWatermark] = useState(true)
-  const [removeWhiteBox, setRemoveWhiteBox] = useState(true)
+  const [saved] = useState(loadOptions)
+  const [theme, setTheme] = useState<PageTheme>(saved.theme === 'dark' ? 'dark' : 'light')
+  const [watermark, setWatermark] = useState(saved.watermark ?? true)
+  const [removeWhiteBox, setRemoveWhiteBox] = useState(saved.removeWhiteBox ?? true)
   const [busy, setBusy] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -174,13 +247,19 @@ export default function PageDesign({
   const watermarkId = useId()
   const whiteBoxId = useId()
   const coverId = useId()
-  const [coverOn, setCoverOn] = useState(false)
-  const [replaceFirst, setReplaceFirst] = useState(true)
-  const [cover, setCover] = useState<CoverSettings>(DEFAULT_COVER)
+  const [coverOn, setCoverOn] = useState(saved.coverOn ?? false)
+  const [replaceFirst, setReplaceFirst] = useState(saved.replaceFirst ?? true)
+  const [cover, setCover] = useState<CoverSettings>({ ...DEFAULT_COVER, ...saved.cover })
   const [logos, setLogos] = useState<Partial<Record<PageTheme, HTMLImageElement>>>({})
   const [fontsReady, setFontsReady] = useState(false)
-  const [useFigures, setUseFigures] = useState(true)
-  const [useHook, setUseHook] = useState(true)
+  const [useFigures, setUseFigures] = useState(saved.useFigures ?? true)
+  const [useHook, setUseHook] = useState(saved.useHook ?? true)
+  /** Online files folder for this passcode; null while not connected. */
+  const folderRef = useRef<string | null>(null)
+  const [online, setOnline] = useState(false)
+  const [filesNote, setFilesNote] = useState<string | null>(null)
+  const savedSettingsRef = useRef(new Map<string, string>())
+  const settingsTimers = useRef(new Map<string, number>())
   const [ledger, setLedger] = useState<PrintLedger>(loadLedger)
   const [ledgerSaved, setLedgerSaved] = useState(true)
   const ledgerRef = useRef(ledger)
@@ -267,6 +346,9 @@ export default function PageDesign({
       passcodeRef.current = passcode
       rememberPasscode(passcode)
       setPasscodeInput('')
+      folderRef.current = await folderFor(passcode)
+      setOnline(true)
+      void restoreFiles(folderRef.current)
       const local = loadLedger()
       // Only the very first time: move a balance kept in this browser up to Supabase.
       if (!remote.jobs.length && local.jobs.length && !wasMovedOnline()) {
@@ -290,6 +372,8 @@ export default function PageDesign({
   }
 
   function disconnect() {
+    folderRef.current = null
+    setOnline(false)
     passcodeRef.current = ''
     syncedRef.current = null
     rememberPasscode(null)
@@ -331,7 +415,7 @@ export default function PageDesign({
   /** Pages that will come out of the printer for this file (cover included). */
   function printPages(item: PdfItem) {
     if (item.status === 'done' && item.pages) return item.pages
-    const source = item.pages ?? 0
+    const source = item.sourcePages ?? item.pages ?? 0
     return source + (coverOn && !replaceFirst ? 1 : 0)
   }
 
@@ -399,6 +483,101 @@ export default function PageDesign({
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  useEffect(() => {
+    try {
+      const value: SavedOptions = { theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook }
+      localStorage.setItem(optionsKey, JSON.stringify(value))
+    } catch {
+      // Not saved; the defaults come back next time.
+    }
+  }, [theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook])
+
+  /** Uploads a file that is not online yet (new, or added before the passcode was typed). */
+  async function putOnline(item: PdfItem) {
+    const folder = folderRef.current
+    if (!folder) return
+    patch(item.id, { cloud: 'uploading', cloudError: undefined })
+    try {
+      const settings = settingsOf({ ...item, resultOnline: false })
+      await uploadOriginal(folder, settings, item.file)
+      savedSettingsRef.current.set(item.id, JSON.stringify(settings))
+      patch(item.id, { cloud: 'saved' })
+    } catch (err) {
+      patch(item.id, { cloud: 'error', cloudError: err instanceof Error ? err.message : 'Upload failed.' })
+    }
+  }
+
+  /** Brings back the files saved online in the last 24 hours (from any computer). */
+  async function restoreFiles(folder: string) {
+    setFilesNote('Loading your online files…')
+    try {
+      const stored = await loadCloudFiles(folder)
+      const known = new Set(itemsRef.current.map((item) => item.id))
+      const restored: PdfItem[] = stored
+        .filter((f) => !known.has(f.id))
+        .map((f): PdfItem => {
+          const resultUrl = f.resultBlob ? URL.createObjectURL(f.resultBlob) : undefined
+          const item: PdfItem = {
+            id: f.id,
+            name: f.name,
+            file: f.file,
+            uploadedAt: f.uploadedAt,
+            sourcePages: f.sourcePages,
+            pages: f.result ? f.result.pages : f.sourcePages,
+            status: resultUrl ? 'done' : 'ready',
+            resultUrl,
+            resultSize: f.result?.size,
+            resultLabel: f.result?.label,
+            resultOnline: Boolean(resultUrl),
+            sides: f.sides,
+            copies: f.copies,
+            jobId: f.jobId,
+            coverText: f.coverText,
+            artSet: f.artSet,
+            reading: true,
+            cloud: 'saved',
+          }
+          savedSettingsRef.current.set(f.id, JSON.stringify(settingsOf(item)))
+          return item
+        })
+      if (restored.length) {
+        setItems((prev) => [...prev, ...restored])
+        setSelectedId((current) => current ?? restored[0].id)
+      }
+      // Files added before the passcode was typed go online now.
+      for (const item of itemsRef.current) if (!item.cloud) void putOnline(item)
+      setFilesNote(null)
+      if (restored.length) void readDetails(restored)
+    } catch (err) {
+      setFilesNote(err instanceof Error ? err.message : 'Could not load the online files.')
+    }
+  }
+
+  // Keep each file's settings online, a moment after they change.
+  useEffect(() => {
+    const folder = folderRef.current
+    if (!folder) return
+    for (const item of items) {
+      if (item.cloud !== 'saved' || item.status === 'working') continue
+      const next = settingsOf(item)
+      const json = JSON.stringify(next)
+      const before = savedSettingsRef.current.get(item.id)
+      if (before === json) continue
+      window.clearTimeout(settingsTimers.current.get(item.id))
+      settingsTimers.current.set(
+        item.id,
+        window.setTimeout(() => {
+          const hadResult = before ? Boolean((JSON.parse(before) as CloudSettings).result) : false
+          savedSettingsRef.current.set(item.id, json)
+          const work = hadResult && !next.result ? removeResult(folder, item.id) : Promise.resolve()
+          void work
+            .then(() => saveSettings(folder, next))
+            .catch(() => savedSettingsRef.current.delete(item.id))
+        }, 800),
+      )
+    }
+  }, [items])
+
   function setCoverField<K extends keyof CoverSettings>(key: K, value: CoverSettings[K]) {
     setCover((prev) => ({ ...prev, [key]: value }))
   }
@@ -413,8 +592,10 @@ export default function PageDesign({
           ...item,
           coverText: next,
           status: item.status === 'error' ? item.status : 'ready',
+          pages: item.sourcePages ?? item.pages,
           resultUrl: undefined,
           resultSize: undefined,
+          resultOnline: false,
           progress: undefined,
         }
       }),
@@ -431,8 +612,10 @@ export default function PageDesign({
           ...item,
           artSet: ((item.artSet ?? 0) + 1) % artSetCount(item, useHook),
           status: item.status === 'error' ? item.status : 'ready',
+          pages: item.sourcePages ?? item.pages,
           resultUrl: undefined,
           resultSize: undefined,
+          resultOnline: false,
           progress: undefined,
         }
       }),
@@ -459,7 +642,15 @@ export default function PageDesign({
         if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
         return item.status === 'error'
           ? item
-          : { ...item, status: 'ready', resultUrl: undefined, resultSize: undefined, progress: undefined }
+          : {
+              ...item,
+              status: 'ready',
+              pages: item.sourcePages ?? item.pages,
+              resultUrl: undefined,
+              resultSize: undefined,
+              resultOnline: false,
+              progress: undefined,
+            }
       }),
     )
   }
@@ -477,6 +668,8 @@ export default function PageDesign({
       id: makeId(),
       name: baseName(file.name),
       file,
+      uploadedAt: Date.now(),
+      sourcePages: null,
       pages: null,
       status: 'ready',
       reading: true,
@@ -489,15 +682,21 @@ export default function PageDesign({
     const { countPdfPages } = await loadEngine()
     for (const item of added) {
       try {
-        patch(item.id, { pages: await countPdfPages(await item.file.arrayBuffer()) })
+        const pages = await countPdfPages(await item.file.arrayBuffer())
+        patch(item.id, { pages, sourcePages: pages })
+        if (folderRef.current) void putOnline({ ...item, pages, sourcePages: pages })
       } catch {
         patch(item.id, { status: 'error', error: 'This PDF could not be opened.' })
       }
     }
 
-    // Read the title, headings and figures for the front cover.
+    await readDetails(added)
+  }
+
+  /** Reads the title, headings and figures of each file for the front cover. */
+  async function readDetails(list: PdfItem[]) {
     const { readPdfDetails } = await import('./pdfRead')
-    for (const item of added) {
+    for (const item of list) {
       let details: Awaited<ReturnType<typeof readPdfDetails>> | null = null
       try {
         details = await readPdfDetails(await item.file.arrayBuffer())
@@ -522,6 +721,9 @@ export default function PageDesign({
   }
 
   function removeItem(id: string) {
+    const target = items.find((item) => item.id === id)
+    if (folderRef.current && target?.cloud) void removeFiles(folderRef.current, [id]).catch(() => undefined)
+    savedSettingsRef.current.delete(id)
     setItems((prev) => {
       const target = prev.find((item) => item.id === id)
       if (target?.resultUrl) URL.revokeObjectURL(target.resultUrl)
@@ -532,6 +734,8 @@ export default function PageDesign({
   }
 
   function clearAll() {
+    const onlineIds = items.filter((item) => item.cloud).map((item) => item.id)
+    if (folderRef.current && onlineIds.length) void removeFiles(folderRef.current, onlineIds).catch(() => undefined)
     for (const item of items) if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
     setItems([])
     setSelectedId(null)
@@ -578,7 +782,17 @@ export default function PageDesign({
             resultUrl: URL.createObjectURL(blob),
             resultSize: blob.size,
             pages: result.pages,
+            resultLabel: BACKGROUNDS[theme].label,
+            resultOnline: false,
           })
+          const folder = folderRef.current
+          if (folder && item.cloud === 'saved') {
+            uploadResult(folder, item.id, item.name, blob)
+              .then(() => patch(item.id, { resultOnline: true }))
+              .catch((err) =>
+                patch(item.id, { cloudError: err instanceof Error ? err.message : 'Designed file not saved online.' }),
+              )
+          }
           setSelectedId((current) => current ?? item.id)
         } catch (err) {
           patch(item.id, {
@@ -599,7 +813,7 @@ export default function PageDesign({
     // The result URL stays alive while the file is listed, so the browser keeps the file name.
     const link = document.createElement('a')
     link.href = item.resultUrl
-    link.download = `${item.name} - A4 ${BACKGROUNDS[theme].label}.pdf`
+    link.download = `${item.name} - A4 ${item.resultLabel ?? BACKGROUNDS[theme].label}.pdf`
     document.body.append(link)
     link.click()
     link.remove()
@@ -666,6 +880,14 @@ export default function PageDesign({
               Choose PDFs
             </button>
           </div>
+          <p className="hint design-online-note">
+            {filesNote ??
+              (online
+                ? 'Files are saved online for 24 hours, so you can open them from any computer with the passcode.'
+                : syncConfigured
+                  ? 'Type the passcode in “Print cost & balance” below to keep files online for 24 hours.'
+                  : 'Files stay on this computer until the page is closed.')}
+          </p>
 
           <div className="design-options">
             <fieldset className="design-themes">
@@ -961,11 +1183,25 @@ export default function PageDesign({
                               ? 'Reading…'
                               : `${item.pages} page${item.pages === 1 ? '' : 's'} · ${formatSize(item.file.size)}`}
                     </span>
+                    <span className="design-online" data-state={item.cloud ?? 'local'}>
+                      {item.cloud === 'saved'
+                        ? `Online until ${keptUntil(item.uploadedAt)}${item.status === 'done' && !item.resultOnline && !item.cloudError ? ' · uploading designed file…' : ''}${item.cloudError ? ` · ${item.cloudError}` : ''}`
+                        : item.cloud === 'uploading'
+                          ? 'Uploading to Supabase…'
+                          : item.cloud === 'error'
+                            ? `Not online: ${item.cloudError ?? 'upload failed'}`
+                            : 'Only on this computer until you open the online balance'}
+                    </span>
                   </div>
                   <div className="design-row-actions">
                     {item.status === 'done' && (
                       <button type="button" className="btn primary" onClick={() => download(item)}>
                         Download
+                      </button>
+                    )}
+                    {item.cloud === 'error' && online && (
+                      <button type="button" className="btn" onClick={() => void putOnline(item)}>
+                        Upload again
                       </button>
                     )}
                     <button

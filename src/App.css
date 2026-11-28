@@ -1771,3 +1771,20 @@ code {
   text-decoration: underline;
   cursor: pointer;
 }
+
+.design-online-note {
+  margin-top: 0.6rem;
+  text-align: center;
+}
+
+.design-online {
+  font-size: 0.8rem !important;
+}
+
+.design-online[data-state='saved'] {
+  color: var(--accent-deep) !important;
+}
+
+.design-online[data-state='error'] {
+  color: #8a4b16 !important;
+}

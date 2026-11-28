@@ -69,6 +69,14 @@ computer. Without this setup they are saved in the browser only.
 3. In the tab, type the passcode once per computer. To change the passcode later, run only the
    last statement of the SQL file again with the new one.
 
+### Keeping uploaded PDFs online for 24 hours
+
+Run `supabase/print_files.sql` after `print_balance.sql`, with your passcode in both places on its
+last statement. Uploaded PDFs (and their designed result and settings) are then saved in a private
+Supabase Storage bucket and can be opened from any computer with the passcode. Files older than
+24 hours are deleted the next time the tab is opened. From now on, change the passcode with the
+last statement of `print_files.sql`.
+
 ## Print workflow
 
 1. Add front images in the order you want them printed.
