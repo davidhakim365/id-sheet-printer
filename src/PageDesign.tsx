@@ -176,7 +176,7 @@ async function fetchBytes(url: string) {
 
 const loadEngine = () => import('./pdfDesign')
 
-const optionsKey = 'tayeh-design-options'
+const OPTIONS_STORAGE_KEY = 'tayeh-design-options'
 
 type SavedOptions = {
   theme: PageTheme
@@ -187,12 +187,15 @@ type SavedOptions = {
   cover: CoverSettings
   useFigures: boolean
   useHook: boolean
+  fitContent: boolean
+  dropPageNumbers: boolean
+  numberPages: boolean
 }
 
 /** Design options are remembered on this computer, so files restored from online match them. */
 function loadOptions(): Partial<SavedOptions> {
   try {
-    const raw = localStorage.getItem(optionsKey)
+    const raw = localStorage.getItem(OPTIONS_STORAGE_KEY)
     return raw ? (JSON.parse(raw) as Partial<SavedOptions>) : {}
   } catch {
     return {}
@@ -238,6 +241,9 @@ export default function PageDesign({
   const [theme, setTheme] = useState<PageTheme>(saved.theme === 'dark' ? 'dark' : 'light')
   const [watermark, setWatermark] = useState(saved.watermark ?? true)
   const [removeWhiteBox, setRemoveWhiteBox] = useState(saved.removeWhiteBox ?? true)
+  const [fitContent, setFitContent] = useState(saved.fitContent ?? true)
+  const [dropPageNumbers, setDropPageNumbers] = useState(saved.dropPageNumbers ?? true)
+  const [numberPages, setNumberPages] = useState(saved.numberPages ?? true)
   const [busy, setBusy] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -306,7 +312,19 @@ export default function PageDesign({
   }, [coverOn, theme, cover, coverText, previewArt, logos, fontsReady])
 
   // Any change of design options makes earlier results out of date.
-  const optionsKey = JSON.stringify([theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook])
+  const optionsKey = JSON.stringify([
+    theme,
+    watermark,
+    removeWhiteBox,
+    coverOn,
+    replaceFirst,
+    cover,
+    useFigures,
+    useHook,
+    fitContent,
+    dropPageNumbers,
+    numberPages,
+  ])
   const lastOptionsKey = useRef(optionsKey)
   useEffect(() => {
     if (lastOptionsKey.current === optionsKey) return
@@ -485,12 +503,24 @@ export default function PageDesign({
 
   useEffect(() => {
     try {
-      const value: SavedOptions = { theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook }
-      localStorage.setItem(optionsKey, JSON.stringify(value))
+      const value: SavedOptions = {
+        theme,
+        watermark,
+        removeWhiteBox,
+        coverOn,
+        replaceFirst,
+        cover,
+        useFigures,
+        useHook,
+        fitContent,
+        dropPageNumbers,
+        numberPages,
+      }
+      localStorage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(value))
     } catch {
       // Not saved; the defaults come back next time.
     }
-  }, [theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook])
+  }, [theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook, fitContent, dropPageNumbers, numberPages])
 
   /** Uploads a file that is not online yet (new, or added before the passcode was typed). */
   async function putOnline(item: PdfItem) {
@@ -758,8 +788,17 @@ export default function PageDesign({
       for (const item of queue) {
         patch(item.id, { status: 'working', progress: { done: 0, total: item.pages ?? 0 } })
         try {
-          const result = await designPdf(await item.file.arrayBuffer(), {
+          const bytes = await item.file.arrayBuffer()
+          const contentBoxes =
+            fitContent || dropPageNumbers
+              ? await import('./pageBounds')
+                  .then(({ measurePages }) => measurePages(bytes, { fit: fitContent, dropPageNumbers }))
+                  .catch(() => undefined)
+              : undefined
+          const result = await designPdf(bytes, {
             background,
+            contentBoxes,
+            pageNumbers: numberPages ? { theme } : null,
             watermark: mark,
             removeWhiteBox,
             cover: coverOn
@@ -925,6 +964,22 @@ export default function PageDesign({
                   onChange={(e) => setRemoveWhiteBox(e.target.checked)}
                 />
                 Remove the white box behind each page
+              </label>
+              <label>
+                <input type="checkbox" checked={fitContent} onChange={(e) => setFitContent(e.target.checked)} />
+                Fit to margins (trim empty space and zoom in)
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={dropPageNumbers}
+                  onChange={(e) => setDropPageNumbers(e.target.checked)}
+                />
+                Remove the file&rsquo;s own page numbers
+              </label>
+              <label>
+                <input type="checkbox" checked={numberPages} onChange={(e) => setNumberPages(e.target.checked)} />
+                Number the pages next to the year (&ldquo;Page 5 | 2027&rdquo;)
               </label>
             </div>
           </div>

@@ -6,12 +6,17 @@ import {
   PDFNumber,
   PDFRawStream,
   PDFRef,
+  StandardFonts,
   decodePDFRawStream,
+  rgb,
   type PDFContext,
   type PDFObject,
 } from 'pdf-lib'
 
 export type PageTheme = 'light' | 'dark'
+
+/** Part of a source page to keep, in PDF units (from the bottom-left corner). */
+export type ContentBox = { left: number; bottom: number; right: number; top: number }
 
 export type DesignOptions = {
   background: ArrayBuffer
@@ -20,6 +25,13 @@ export type DesignOptions = {
   removeWhiteBox: boolean
   /** A full-page A4 JPEG cover, added before the pages or in place of page 1. */
   cover?: { jpeg: ArrayBuffer; replaceFirstPage: boolean } | null
+  /**
+   * For each source page, the box with its real content (page number and repeated footer left out).
+   * The box is zoomed to fill the template's white area. A missing entry uses the whole page.
+   */
+  contentBoxes?: (ContentBox | null)[]
+  /** Print "Page N" in the footer, left of the template's year. */
+  pageNumbers?: { theme: PageTheme } | null
   onProgress?: (done: number, total: number) => void
 }
 
@@ -46,6 +58,20 @@ export const SAFE_AREA = {
 const WATERMARK_WIDTH = 340
 const WATERMARK_OPACITY = 0.07
 
+/** Zoom limit compared with fitting the whole page, so a nearly empty page is not blown up. */
+const MAX_ZOOM = 1.8
+
+/**
+ * The page number sits left of the divider before the template's year ("Page 5 | 2027"),
+ * measured on the 1107 × 1600 px template image: divider at x 810, year text from y 1519 to 1543.
+ */
+const PAGE_NUMBER = {
+  right: 790 / 1107,
+  baseline: 1543 / 1600,
+  capHeight: 24 / 1600,
+  colour: { light: rgb(0.086, 0.306, 0.498), dark: rgb(0.49, 0.682, 0.953) },
+}
+
 export async function countPdfPages(data: ArrayBuffer): Promise<number> {
   const doc = await PDFDocument.load(data, { ignoreEncryption: true, updateMetadata: false })
   return doc.getPageCount()
@@ -66,8 +92,15 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
   const out = await PDFDocument.create()
   const background = await out.embedJpg(options.background)
   const watermark = options.watermark ? await out.embedPng(options.watermark) : null
-  const keptPages = options.cover?.replaceFirstPage && srcPages.length > 1 ? srcPages.slice(1) : srcPages
-  const embedded = await out.embedPages(keptPages)
+  const firstKept = options.cover?.replaceFirstPage && srcPages.length > 1 ? 1 : 0
+  const keptPages = srcPages.slice(firstKept)
+  const boxes = keptPages.map((page, i) => usableBox(options.contentBoxes?.[firstKept + i], page.getSize()))
+  const embedded = await out.embedPages(
+    keptPages,
+    boxes.map((box) => box ?? undefined),
+  )
+  const numberFont = options.pageNumbers ? await out.embedFont(StandardFonts.HelveticaBold) : null
+  const labelFont = options.pageNumbers ? await out.embedFont(StandardFonts.Helvetica) : null
 
   if (options.cover) {
     const coverImage = await out.embedJpg(options.cover.jpeg)
@@ -101,13 +134,40 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
       })
     }
 
-    const scale = Math.min(areaW / content.width, areaH / content.height)
+    const box = boxes[index]
+    const full = keptPages[index].getSize()
+    const fitWhole = Math.min(areaW / full.width, areaH / full.height)
+    const scale = Math.min(areaW / content.width, areaH / content.height, box ? fitWhole * MAX_ZOOM : Infinity)
+    const w = content.width * scale
+    const h = content.height * scale
     page.drawPage(content, {
-      x: areaX + (areaW - content.width * scale) / 2,
-      y: areaY + (areaH - content.height * scale) / 2,
+      x: areaX + (areaW - w) / 2,
+      // A cropped page starts at the top of the white area; a whole page is centred as before.
+      y: box ? areaTop - h - Math.min(6, (areaH - h) / 2) : areaY + (areaH - h) / 2,
       xScale: scale,
       yScale: scale,
     })
+
+    if (options.pageNumbers && numberFont && labelFont) {
+      const n = String(out.getPageCount())
+      const size = (PAGE_NUMBER.capHeight * A4.height) / 0.72
+      const labelSize = size * 0.62
+      const colour = PAGE_NUMBER.colour[options.pageNumbers.theme]
+      const right = PAGE_NUMBER.right * A4.width
+      const baseline = A4.height - PAGE_NUMBER.baseline * A4.height
+      const numberWidth = numberFont.widthOfTextAtSize(n, size)
+      const label = 'Page'
+      const labelWidth = labelFont.widthOfTextAtSize(label, labelSize)
+      page.drawText(n, { x: right - numberWidth, y: baseline, size, font: numberFont, color: colour })
+      page.drawText(label, {
+        x: right - numberWidth - labelWidth - size * 0.25,
+        y: baseline,
+        size: labelSize,
+        font: labelFont,
+        color: colour,
+        opacity: 0.85,
+      })
+    }
     options.onProgress?.(index + 1, embedded.length)
   })
 
@@ -115,6 +175,15 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
   out.setProducer('Tayeh Design and Print')
   const bytes = await out.save({ useObjectStreams: true })
   return { bytes, pages: out.getPageCount(), whiteBoxesRemoved }
+}
+
+/** A content box worth using: inside the page and not tiny. Otherwise null (use the whole page). */
+function usableBox(box: ContentBox | null | undefined, size: { width: number; height: number }): ContentBox | null {
+  if (!box) return null
+  const w = box.right - box.left
+  const h = box.top - box.bottom
+  if (!(w > size.width * 0.15 && h > size.height * 0.08)) return null
+  return box
 }
 
 /* ------------------------------------------------------------------ */
