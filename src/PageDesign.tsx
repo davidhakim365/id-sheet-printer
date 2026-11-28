@@ -22,6 +22,24 @@ import {
   type PrintLedger,
   type PrintSides,
 } from './printLedger'
+import {
+  WrongPasscodeError,
+  loadRemote,
+  markMovedOnline,
+  wasMovedOnline,
+  rememberPasscode,
+  saveRemote,
+  savedPasscode,
+  syncConfigured,
+} from './printSync'
+
+type SyncState =
+  | { status: 'off' }
+  | { status: 'locked'; error?: string }
+  | { status: 'connecting' }
+  | { status: 'saving' }
+  | { status: 'saved'; at: Date }
+  | { status: 'error'; error: string }
 import darkBackgroundUrl from './assets/page-design/background-dark.jpg'
 import lightBackgroundUrl from './assets/page-design/background-light.jpg'
 import darkLogoUrl from './assets/page-design/logo-dark.png'
@@ -165,7 +183,18 @@ export default function PageDesign({
   const [useHook, setUseHook] = useState(true)
   const [ledger, setLedger] = useState<PrintLedger>(loadLedger)
   const [ledgerSaved, setLedgerSaved] = useState(true)
+  const ledgerRef = useRef(ledger)
+  ledgerRef.current = ledger
   const copiesId = useId()
+  const passcodeId = useId()
+  const [sync, setSync] = useState<SyncState>(() =>
+    syncConfigured ? (savedPasscode() ? { status: 'connecting' } : { status: 'locked' }) : { status: 'off' },
+  )
+  const [passcodeInput, setPasscodeInput] = useState('')
+  const passcodeRef = useRef('')
+  /** The balance as last saved in (or loaded from) Supabase, to skip saving it back unchanged. */
+  const syncedRef = useRef<string | null>(null)
+  const saveTimer = useRef<number | undefined>(undefined)
   const coverCanvasRef = useRef<HTMLCanvasElement>(null)
   itemsRef.current = items
 
@@ -209,6 +238,95 @@ export default function PageDesign({
   useEffect(() => {
     setLedgerSaved(saveLedger(ledger))
   }, [ledger])
+
+  async function pushLedger(next: PrintLedger) {
+    const passcode = passcodeRef.current
+    if (!passcode) return
+    const snapshot = JSON.stringify(next)
+    setSync({ status: 'saving' })
+    try {
+      await saveRemote(passcode, next)
+      syncedRef.current = snapshot
+      setSync({ status: 'saved', at: new Date() })
+    } catch (err) {
+      if (err instanceof WrongPasscodeError) {
+        passcodeRef.current = ''
+        rememberPasscode(null)
+        setSync({ status: 'locked', error: 'The passcode was changed. Type the new one.' })
+      } else {
+        setSync({ status: 'error', error: err instanceof Error ? err.message : 'Could not save online.' })
+      }
+    }
+  }
+
+  /** Opens the online balance. The first time, a balance kept only in this browser is moved up. */
+  async function connect(passcode: string) {
+    setSync({ status: 'connecting' })
+    try {
+      const remote = await loadRemote(passcode)
+      passcodeRef.current = passcode
+      rememberPasscode(passcode)
+      setPasscodeInput('')
+      const local = loadLedger()
+      // Only the very first time: move a balance kept in this browser up to Supabase.
+      if (!remote.jobs.length && local.jobs.length && !wasMovedOnline()) {
+        markMovedOnline()
+        setLedger(local)
+        await pushLedger(local)
+      } else {
+        markMovedOnline()
+        syncedRef.current = JSON.stringify(remote)
+        setLedger(remote)
+        setSync({ status: 'saved', at: new Date() })
+      }
+    } catch (err) {
+      if (err instanceof WrongPasscodeError) {
+        rememberPasscode(null)
+        setSync({ status: 'locked', error: err.message })
+      } else {
+        setSync({ status: 'error', error: err instanceof Error ? err.message : 'Could not reach Supabase.' })
+      }
+    }
+  }
+
+  function disconnect() {
+    passcodeRef.current = ''
+    syncedRef.current = null
+    rememberPasscode(null)
+    setSync({ status: 'locked' })
+  }
+
+  // Connect with the passcode remembered on this computer.
+  useEffect(() => {
+    const passcode = savedPasscode()
+    if (syncConfigured && passcode) void connect(passcode)
+  }, [])
+
+  // Save changes online a moment after they happen.
+  useEffect(() => {
+    if (!passcodeRef.current || syncedRef.current === null) return
+    if (JSON.stringify(ledger) === syncedRef.current) return
+    window.clearTimeout(saveTimer.current)
+    saveTimer.current = window.setTimeout(() => void pushLedger(ledger), 700)
+    return () => window.clearTimeout(saveTimer.current)
+  }, [ledger])
+
+  // Coming back to the tab: pick up changes made on another computer.
+  useEffect(() => {
+    function onFocus() {
+      if (!passcodeRef.current || syncedRef.current === null) return
+      if (JSON.stringify(ledgerRef.current) !== syncedRef.current) return
+      loadRemote(passcodeRef.current)
+        .then((remote) => {
+          if (JSON.stringify(ledgerRef.current) !== syncedRef.current) return
+          syncedRef.current = JSON.stringify(remote)
+          setLedger(remote)
+        })
+        .catch(() => undefined)
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
 
   /** Pages that will come out of the printer for this file (cover included). */
   function printPages(item: PdfItem) {
@@ -937,6 +1055,65 @@ export default function PageDesign({
                 />
               </label>
             </div>
+          </div>
+
+          <div className="print-sync" data-status={sync.status}>
+            {sync.status === 'off' && (
+              <p className="hint">
+                Saved in this browser only. Add the Supabase keys (see the README) to keep it online.
+              </p>
+            )}
+            {sync.status === 'locked' && (
+              <form
+                className="print-sync-form"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (passcodeInput.trim()) void connect(passcodeInput.trim())
+                }}
+              >
+                <label className="design-print-field" htmlFor={passcodeId}>
+                  Passcode
+                  <input
+                    id={passcodeId}
+                    type="password"
+                    autoComplete="current-password"
+                    value={passcodeInput}
+                    onChange={(e) => setPasscodeInput(e.target.value)}
+                  />
+                </label>
+                <button type="submit" className="btn primary" disabled={!passcodeInput.trim()}>
+                  Open online balance
+                </button>
+                <p className="hint">
+                  {sync.error ?? 'Type the passcode once on this computer to save the balance in Supabase.'}
+                </p>
+              </form>
+            )}
+            {sync.status === 'connecting' && <p className="hint">Opening the online balance…</p>}
+            {sync.status === 'saving' && <p className="hint">Saving online…</p>}
+            {sync.status === 'saved' && (
+              <p className="hint">
+                <span className="print-sync-ok">Saved online</span> ·{' '}
+                {sync.at.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })} ·{' '}
+                <button type="button" className="print-sync-link" onClick={disconnect}>
+                  Forget the passcode on this computer
+                </button>
+              </p>
+            )}
+            {sync.status === 'error' && (
+              <p className="hint warn">
+                Not saved online: {sync.error}{' '}
+                <button
+                  type="button"
+                  className="print-sync-link"
+                  onClick={() =>
+                    syncedRef.current === null ? void connect(passcodeRef.current || savedPasscode()) : void pushLedger(ledger)
+                  }
+                >
+                  Try again
+                </button>
+              </p>
+            )}
           </div>
 
           <div className="money-summary print-summary">

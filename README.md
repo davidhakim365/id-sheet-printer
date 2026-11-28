@@ -54,6 +54,20 @@ read from each uploaded file (with `pdfjs-dist`) and can be edited before design
 
 Everything runs in the browser with `pdf-lib`; the template images live in `src/assets/page-design/`.
 
+### Saving the print balance online (Supabase)
+
+The print balance and print log can be kept in Supabase so they are safe and the same on every
+computer. Without this setup they are saved in the browser only.
+
+1. In Supabase, open **SQL Editor → New query**, paste `supabase/print_balance.sql`, change the
+   passcode on its last line to your own, and press **Run**.
+2. Paste the **anon public** key from **Project Settings → API** into `src/supabaseConfig.ts`
+   and commit it. That key is meant to be public. Never use the `service_role` key or the
+   database password there. (Alternatively set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`
+   as environment variables, which take priority.)
+3. In the tab, type the passcode once per computer. To change the passcode later, run only the
+   last statement of the SQL file again with the new one.
+
 ## Print workflow
 
 1. Add front images in the order you want them printed.
