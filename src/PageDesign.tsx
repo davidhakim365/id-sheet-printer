@@ -220,6 +220,7 @@ export default function PageDesign({
       file,
       pages: null,
       status: 'ready',
+      reading: true,
     }))
     setItems((prev) => [...prev, ...added])
     setSelectedId((current) => current ?? added[0].id)
@@ -236,7 +237,6 @@ export default function PageDesign({
     // Read the title, headings and figures for the front cover.
     const { readPdfDetails } = await import('./pdfRead')
     for (const item of added) {
-      patch(item.id, { reading: true })
       let details: Awaited<ReturnType<typeof readPdfDetails>> | null = null
       try {
         details = await readPdfDetails(await item.file.arrayBuffer())

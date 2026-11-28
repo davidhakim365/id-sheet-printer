@@ -160,16 +160,18 @@ async function pickFigures(pages: PDFPageProxy[]): Promise<string[]> {
   for (let index = 0; index < pages.length; index += 1) {
     const found = await imageBoxes(pages[index], index)
     found.sort((a, b) => b.score - a.score)
-    if (found[0]) boxes.push(found[0])
+    boxes.push(...found.slice(0, 2))
   }
   // Prefer pages after the title page, then the largest figure-like images.
   boxes.sort((a, b) => (a.page === 0 ? 1 : 0) - (b.page === 0 ? 1 : 0) || b.score - a.score)
 
-  // Cut out the best few, then keep the most drawing-like ones (coloured lines, little text).
-  const cut: { url: string; rank: number; page: number }[] = []
-  for (const box of boxes.slice(0, 8)) {
-    const crop = await cropBox(pages[box.page], box)
-    if (crop) cut.push({ url: crop.url, rank: crop.drawing + box.score, page: box.page })
+  // Clean up the best candidates, then keep the most drawing-like ones that are whole.
+  const cut: (Figure & { rank: number; page: number })[] = []
+  for (const box of boxes.slice(0, 16)) {
+    const figure = await cropFigure(pages[box.page], box)
+    if (!figure || figure.cutOff || figure.notDrawing) continue
+    if (cut.some((other) => hashDistance(other.hash, figure.hash) < 10)) continue
+    cut.push({ ...figure, rank: figure.drawing + box.score, page: box.page })
   }
   return cut
     .sort((a, b) => b.rank - a.rank)
@@ -211,48 +213,318 @@ async function imageBoxes(page: PDFPageProxy, index: number): Promise<Box[]> {
   return boxes
 }
 
-async function cropBox(page: PDFPageProxy, box: Box): Promise<{ url: string; drawing: number } | null> {
+type Figure = {
+  url: string
+  /** Coloured line work scores high, plain text scores low. */
+  drawing: number
+  /** The drawing runs off the edge of the picture, so it would look cut. */
+  cutOff: boolean
+  /** Mostly text, a photo or a filled screenshot rather than a line drawing. */
+  notDrawing: boolean
+  hash: boolean[]
+}
+
+/** Pixel that belongs to the drawing (not white or the light grey of book scans). */
+function isInk(r: number, g: number, b: number) {
+  const hi = Math.max(r, g, b)
+  const lo = Math.min(r, g, b)
+  return lo < 200 || hi - lo > 45
+}
+
+/**
+ * Renders one picture from the page and cleans it for the cover:
+ * keeps only the main drawing (dropping captions and separate text lines),
+ * trims the empty margin and makes the paper background transparent.
+ */
+async function cropFigure(page: PDFPageProxy, box: Box): Promise<Figure | null> {
   const scale = Math.min(3, 700 / Math.max(box.w, box.h))
   const viewport = page.getViewport({ scale })
   const canvas = document.createElement('canvas')
   canvas.width = Math.ceil(viewport.width)
   canvas.height = Math.ceil(viewport.height)
-  const ctx = canvas.getContext('2d')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
   if (!ctx) return null
   ctx.fillStyle = '#fff'
   ctx.fillRect(0, 0, canvas.width, canvas.height)
   await page.render({ canvas, canvasContext: ctx, viewport }).promise
 
-  const pad = 2 * scale
-  const sx = Math.max(0, box.x * scale - pad)
-  const sy = Math.max(0, box.y * scale - pad)
-  const sw = Math.min(canvas.width - sx, box.w * scale + pad * 2)
-  const sh = Math.min(canvas.height - sy, box.h * scale + pad * 2)
-  const out = document.createElement('canvas')
-  out.width = Math.round(sw)
-  out.height = Math.round(sh)
-  const octx = out.getContext('2d')
-  if (!octx || !out.width || !out.height) return null
-  octx.drawImage(canvas, sx, sy, sw, sh, 0, 0, out.width, out.height)
+  const sx = Math.max(0, Math.floor(box.x * scale))
+  const sy = Math.max(0, Math.floor(box.y * scale))
+  const W = Math.min(canvas.width - sx, Math.ceil(box.w * scale))
+  const H = Math.min(canvas.height - sy, Math.ceil(box.h * scale))
+  if (W < 20 || H < 20) return null
+  const img = ctx.getImageData(sx, sy, W, H)
+  const px = img.data
 
-  // How much of the crop is coloured line work versus dark text.
-  const { data } = octx.getImageData(0, 0, out.width, out.height)
+  // Ink map on a coarse grid of cells.
+  const cell = 3
+  const cw = Math.ceil(W / cell)
+  const ch = Math.ceil(H / cell)
+  const ink = new Uint8Array(cw * ch)
+  let inkPixels = 0
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      const i = (y * W + x) * 4
+      if (isInk(px[i], px[i + 1], px[i + 2])) {
+        ink[Math.floor(y / cell) * cw + Math.floor(x / cell)] = 1
+        inkPixels += 1
+      }
+    }
+  }
+  if (inkPixels < W * H * 0.01) return null
+
+  // Join strokes that are close together, then find connected groups.
+  const reach = Math.max(2, Math.round(Math.max(cw, ch) * 0.025))
+  const grown = dilate(ink, cw, ch, reach)
+  const label = new Int32Array(cw * ch).fill(-1)
+  const groups: { count: number; x0: number; y0: number; x1: number; y1: number }[] = []
+  const queue: number[] = []
+  for (let start = 0; start < cw * ch; start += 1) {
+    if (!grown[start] || label[start] !== -1) continue
+    const g = { count: 0, x0: cw, y0: ch, x1: 0, y1: 0 }
+    label[start] = groups.length
+    queue.length = 0
+    queue.push(start)
+    while (queue.length) {
+      const at = queue.pop() as number
+      const x = at % cw
+      const y = (at - x) / cw
+      if (ink[at]) g.count += 1
+      g.x0 = Math.min(g.x0, x)
+      g.y0 = Math.min(g.y0, y)
+      g.x1 = Math.max(g.x1, x)
+      g.y1 = Math.max(g.y1, y)
+      for (const [dx, dy] of [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ]) {
+        const nx = x + dx
+        const ny = y + dy
+        if (nx < 0 || ny < 0 || nx >= cw || ny >= ch) continue
+        const n = ny * cw + nx
+        if (grown[n] && label[n] === -1) {
+          label[n] = groups.length
+          queue.push(n)
+        }
+      }
+    }
+    groups.push(g)
+  }
+  if (!groups.length) return null
+
+  // The main drawing is the biggest group; keep groups that sit inside or right next to it.
+  const size = (g: (typeof groups)[number]) => (g.x1 - g.x0) * (g.y1 - g.y0) + g.count
+  const main = groups.reduce((a, b) => (size(b) > size(a) ? b : a))
+  const margin = reach * 2
+  const keep = groups.map(
+    (g) =>
+      g === main ||
+      (g.x0 >= main.x0 - margin && g.x1 <= main.x1 + margin && g.y0 >= main.y0 - margin && g.y1 <= main.y1 + margin),
+  )
+  let x0 = cw
+  let y0 = ch
+  let x1 = 0
+  let y1 = 0
+  groups.forEach((g, i) => {
+    if (!keep[i]) return
+    x0 = Math.min(x0, g.x0)
+    y0 = Math.min(y0, g.y0)
+    x1 = Math.max(x1, g.x1)
+    y1 = Math.max(y1, g.y1)
+  })
+  // Grown cells reach past the real ink; bring the box back in.
+  x0 = Math.max(0, x0 + reach - 1)
+  y0 = Math.max(0, y0 + reach - 1)
+  x1 = Math.min(cw - 1, x1 - reach + 1)
+  y1 = Math.min(ch - 1, y1 - reach + 1)
+  if (x1 - x0 < 8 || y1 - y0 < 8) return null
+
+  // Ink along the picture's edge means the drawing (or text) continues outside it.
+  let touching = 0
+  for (let cy = 0; cy < ch; cy += 1) {
+    for (let cx = 0; cx < cw; cx += 1) {
+      if (cx > 0 && cy > 0 && cx < cw - 1 && cy < ch - 1) continue
+      const c = cy * cw + cx
+      if (ink[c] && label[c] !== -1 && keep[label[c]]) touching += 1
+    }
+  }
+  const cutOff = touching > 4
+
+  // Share of the ink that belongs to long strokes. Drawings are made of long lines;
+  // text is made of many small letters.
+  const longShare = strokeShare(ink, cw, ch, x0, y0, x1, y1)
+
+  // Copy the kept drawing with a transparent background.
+  const pad = 6
+  const ox = x0 * cell
+  const oy = y0 * cell
+  const ow = Math.min(W, (x1 + 1) * cell) - ox
+  const oh = Math.min(H, (y1 + 1) * cell) - oy
+  const out = document.createElement('canvas')
+  out.width = ow + pad * 2
+  out.height = oh + pad * 2
+  const octx = out.getContext('2d')
+  if (!octx) return null
+  const outImg = octx.createImageData(out.width, out.height)
+  const o = outImg.data
   let colour = 0
   let dark = 0
-  let ink = 0
-  for (let i = 0; i < data.length; i += 16) {
-    const r = data[i]
-    const g = data[i + 1]
-    const b = data[i + 2]
-    const hi = Math.max(r, g, b)
-    const lo = Math.min(r, g, b)
-    if (hi > 235 && lo > 225) continue
-    ink += 1
-    if (hi - lo > 70) colour += 1
-    else if (hi < 110) dark += 1
+  let kept = 0
+  for (let y = 0; y < oh; y += 1) {
+    for (let x = 0; x < ow; x += 1) {
+      const gx = ox + x
+      const gy = oy + y
+      const c = Math.floor(gy / cell) * cw + Math.floor(gx / cell)
+      if (label[c] === -1 || !keep[label[c]]) continue
+      const i = (gy * W + gx) * 4
+      const r = px[i]
+      const g = px[i + 1]
+      const b = px[i + 2]
+      const lo = Math.min(r, g, b)
+      const hi = Math.max(r, g, b)
+      // Paper white and light grey fade out; coloured strokes and dark text stay solid.
+      const alpha = hi - lo > 45 ? Math.min(1, (250 - lo) / 80) : Math.min(1, (238 - lo) / 70)
+      if (alpha <= 0) continue
+      const j = ((y + pad) * out.width + (x + pad)) * 4
+      o[j] = r
+      o[j + 1] = g
+      o[j + 2] = b
+      o[j + 3] = Math.round(alpha * 255)
+      if (isInk(r, g, b)) {
+        kept += 1
+        if (hi - lo > 70) colour += 1
+        else if (hi < 110) dark += 1
+      }
+    }
   }
-  // Skip near-empty crops (masks, faint overlays).
-  if (ink < (data.length / 16) * 0.03) return null
-  const drawing = colour / ink - (dark / ink) * 0.5
-  return { url: out.toDataURL('image/png'), drawing }
+  if (!kept) return null
+  octx.putImageData(outImg, 0, 0)
+
+  const colourShare = colour / kept
+  const darkShare = dark / kept
+  // Line drawings leave most of their box empty; photos and screenshots fill it.
+  const density = kept / (ow * oh)
+  // Text lines: dark ink spread in thin rows across the full width.
+  const aspect = ow / oh
+  const notDrawing =
+    density > 0.28 ||
+    aspect > 2.4 ||
+    aspect < 0.42 ||
+    longShare < 0.5 ||
+    (darkShare > 0.45 && colourShare < 0.3) ||
+    colourShare < 0.12
+
+  return {
+    url: out.toDataURL('image/png'),
+    drawing: colourShare - darkShare * 0.5 + longShare,
+    cutOff,
+    notDrawing,
+    hash: averageHash(octx, out.width, out.height),
+  }
+}
+
+/** Fraction of ink cells inside the box that belong to strokes at least 18% as long as the box. */
+function strokeShare(ink: Uint8Array, w: number, _h: number, x0: number, y0: number, x1: number, y1: number) {
+  const bw = x1 - x0 + 1
+  const bh = y1 - y0 + 1
+  const minLen = Math.max(bw, bh) * 0.18
+  const seen = new Uint8Array(bw * bh)
+  const stack: number[] = []
+  let total = 0
+  let long = 0
+  for (let sy = 0; sy < bh; sy += 1) {
+    for (let sx = 0; sx < bw; sx += 1) {
+      const start = sy * bw + sx
+      if (seen[start] || !ink[(y0 + sy) * w + x0 + sx]) continue
+      seen[start] = 1
+      stack.length = 0
+      stack.push(start)
+      let count = 0
+      let ax = bw
+      let ay = bh
+      let bx = 0
+      let by = 0
+      while (stack.length) {
+        const at = stack.pop() as number
+        const x = at % bw
+        const y = (at - x) / bw
+        count += 1
+        ax = Math.min(ax, x)
+        ay = Math.min(ay, y)
+        bx = Math.max(bx, x)
+        by = Math.max(by, y)
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            const nx = x + dx
+            const ny = y + dy
+            if (nx < 0 || ny < 0 || nx >= bw || ny >= bh) continue
+            const n = ny * bw + nx
+            if (!seen[n] && ink[(y0 + ny) * w + x0 + nx]) {
+              seen[n] = 1
+              stack.push(n)
+            }
+          }
+        }
+      }
+      total += count
+      if (Math.max(bx - ax, by - ay) + 1 >= minLen) long += count
+    }
+  }
+  return total ? long / total : 0
+}
+
+function dilate(src: Uint8Array, w: number, h: number, r: number) {
+  const tmp = new Uint8Array(w * h)
+  for (let y = 0; y < h; y += 1) {
+    let last = -Infinity
+    for (let x = 0; x < w; x += 1) {
+      if (src[y * w + x]) last = x
+      if (x - last <= r) tmp[y * w + x] = 1
+    }
+    last = Infinity
+    for (let x = w - 1; x >= 0; x -= 1) {
+      if (src[y * w + x]) last = x
+      if (last - x <= r) tmp[y * w + x] = 1
+    }
+  }
+  const out = new Uint8Array(w * h)
+  for (let x = 0; x < w; x += 1) {
+    let last = -Infinity
+    for (let y = 0; y < h; y += 1) {
+      if (tmp[y * w + x]) last = y
+      if (y - last <= r) out[y * w + x] = 1
+    }
+    last = Infinity
+    for (let y = h - 1; y >= 0; y -= 1) {
+      if (tmp[y * w + x]) last = y
+      if (last - y <= r) out[y * w + x] = 1
+    }
+  }
+  return out
+}
+
+/** 8 × 8 fingerprint, so the same figure from two pages is only used once. */
+function averageHash(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const small = document.createElement('canvas')
+  small.width = 8
+  small.height = 8
+  const sctx = small.getContext('2d')
+  if (!sctx) return []
+  sctx.fillStyle = '#fff'
+  sctx.fillRect(0, 0, 8, 8)
+  sctx.drawImage(ctx.canvas, 0, 0, w, h, 0, 0, 8, 8)
+  const d = sctx.getImageData(0, 0, 8, 8).data
+  const values: number[] = []
+  for (let i = 0; i < d.length; i += 4) values.push(d[i] + d[i + 1] + d[i + 2])
+  const mean = values.reduce((a, b) => a + b, 0) / values.length
+  return values.map((v) => v < mean)
+}
+
+function hashDistance(a: boolean[], b: boolean[]) {
+  if (a.length !== b.length) return 64
+  let d = 0
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) d += 1
+  return d
 }

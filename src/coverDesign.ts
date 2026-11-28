@@ -217,7 +217,7 @@ export function drawCover(
     }
     ctx.globalAlpha = 1
   }
-  network(110, 2, 208, 48, 26, 3)
+  network(110, 2, 208, figures.length ? 32 : 48, figures.length ? 18 : 26, 3)
   network(2, 140, 60, 200, 14, 8)
 
   if (!figures.length) drawTriangle(ctx, mm, font, p, theme)
@@ -462,54 +462,94 @@ function drawTriangle(
   ctx.fillText('x°', mm(107), mm(108))
   ctx.fillText('y°', mm(170), mm(108))
 }
-/** Figures from the uploaded file, shown as slightly tilted cards in the top half of the cover. */
+/**
+ * Figures from the uploaded file, laid out in one white panel at the top right of the cover:
+ * one figure fills it, two sit side by side, three use a large slot and two small ones.
+ */
 function drawFigures(
   ctx: CanvasRenderingContext2D,
   mm: (v: number) => number,
   figures: HTMLImageElement[],
   p: Palette,
 ) {
-  const slots: Record<number, { cx: number; cy: number; w: number; h: number; rot: number }[]> = {
-    1: [{ cx: 140, cy: 78, w: 112, h: 72, rot: -2.5 }],
-    2: [
-      { cx: 118, cy: 72, w: 74, h: 58, rot: -5 },
-      { cx: 172, cy: 86, w: 64, h: 52, rot: 4 },
-    ],
-    3: [
-      { cx: 112, cy: 74, w: 58, h: 50, rot: -6 },
-      { cx: 160, cy: 64, w: 58, h: 48, rot: 3 },
-      { cx: 182, cy: 100, w: 44, h: 36, rot: -3 },
-    ],
-  }
   const list = figures.slice(0, 3)
-  slots[list.length].forEach((slot, i) => {
-    const img = list[i]
-    const pad = 3
-    const aspect = img.naturalWidth / Math.max(1, img.naturalHeight)
-    let iw = slot.w - pad * 2
-    let ih = iw / aspect
-    if (ih > slot.h - pad * 2) {
-      ih = slot.h - pad * 2
-      iw = ih * aspect
+  const panel = { x: 84, y: 32, w: 114, h: 84 }
+
+  ctx.save()
+  ctx.shadowColor = 'rgba(10,30,90,0.18)'
+  ctx.shadowBlur = mm(7)
+  ctx.shadowOffsetY = mm(2)
+  ctx.beginPath()
+  ctx.roundRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(panel.h), mm(6))
+  ctx.fillStyle = '#FFFFFF'
+  ctx.fill()
+  ctx.restore()
+  ctx.strokeStyle = p.cardBorder
+  ctx.lineWidth = mm(0.3)
+  ctx.stroke()
+
+  // Blue accent along the top edge, like the template's frame.
+  ctx.save()
+  ctx.beginPath()
+  ctx.roundRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(panel.h), mm(6))
+  ctx.clip()
+  ctx.fillStyle = '#2F6BFF'
+  ctx.fillRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(1.2))
+  ctx.restore()
+
+  // Put the widest figure in the large slot.
+  const aspect = (img: HTMLImageElement) => img.naturalWidth / Math.max(1, img.naturalHeight)
+  const ordered = list.length === 3 ? [...list].sort((a, b) => aspect(b) - aspect(a)) : list
+
+  const inner = { x: panel.x + 5, y: panel.y + 6, w: panel.w - 10, h: panel.h - 10 }
+  const gap = 4
+  let slots: { x: number; y: number; w: number; h: number }[]
+  if (ordered.length === 1) {
+    slots = [inner]
+  } else if (ordered.length === 2) {
+    const w = (inner.w - gap) / 2
+    slots = [
+      { x: inner.x, y: inner.y, w, h: inner.h },
+      { x: inner.x + w + gap, y: inner.y, w, h: inner.h },
+    ]
+  } else {
+    const bigW = inner.w * 0.58
+    const smallW = inner.w - bigW - gap
+    const smallH = (inner.h - gap) / 2
+    slots = [
+      { x: inner.x, y: inner.y, w: bigW, h: inner.h },
+      { x: inner.x + bigW + gap, y: inner.y, w: smallW, h: smallH },
+      { x: inner.x + bigW + gap, y: inner.y + smallH + gap, w: smallW, h: smallH },
+    ]
+  }
+
+  // Thin dividers between slots.
+  ctx.strokeStyle = '#E2EAF8'
+  ctx.lineWidth = mm(0.3)
+  ctx.beginPath()
+  if (slots.length >= 2) {
+    const x = slots[1].x - gap / 2
+    ctx.moveTo(mm(x), mm(inner.y + 2))
+    ctx.lineTo(mm(x), mm(inner.y + inner.h - 2))
+  }
+  if (slots.length === 3) {
+    const y = slots[2].y - gap / 2
+    ctx.moveTo(mm(slots[1].x + 2), mm(y))
+    ctx.lineTo(mm(slots[1].x + slots[1].w - 2), mm(y))
+  }
+  ctx.stroke()
+
+  ordered.forEach((img, i) => {
+    const slot = slots[i]
+    const pad = 2
+    const a = aspect(img)
+    let w = slot.w - pad * 2
+    let h = w / a
+    if (h > slot.h - pad * 2) {
+      h = slot.h - pad * 2
+      w = h * a
     }
-    const cw = iw + pad * 2
-    const ch = ih + pad * 2
-    ctx.save()
-    ctx.translate(mm(slot.cx), mm(slot.cy))
-    ctx.rotate((slot.rot * Math.PI) / 180)
-    ctx.shadowColor = 'rgba(10,30,90,0.22)'
-    ctx.shadowBlur = mm(6)
-    ctx.shadowOffsetY = mm(2)
-    ctx.beginPath()
-    ctx.roundRect(mm(-cw / 2), mm(-ch / 2), mm(cw), mm(ch), mm(3))
-    ctx.fillStyle = '#FFFFFF'
-    ctx.fill()
-    ctx.shadowColor = 'transparent'
-    ctx.strokeStyle = p.cardBorder
-    ctx.lineWidth = mm(0.3)
-    ctx.stroke()
-    ctx.drawImage(img, mm(-iw / 2), mm(-ih / 2), mm(iw), mm(ih))
-    ctx.restore()
+    ctx.drawImage(img, mm(slot.x + (slot.w - w) / 2), mm(slot.y + (slot.h - h) / 2), mm(w), mm(h))
   })
 }
 
