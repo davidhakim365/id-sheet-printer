@@ -1537,3 +1537,9 @@ code {
 .field textarea:disabled {
   opacity: 0.55;
 }
+
+.design-source-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}

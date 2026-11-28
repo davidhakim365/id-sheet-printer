@@ -26,6 +26,16 @@ export const DEFAULT_COVER: CoverSettings = {
   winter: false,
 }
 
+/** Pictures from the uploaded file for the cover. */
+export type CoverArt = {
+  /** A cartoon, comic or real-life photo to catch the eye. */
+  hook: HTMLImageElement | null
+  /** Clean line drawings with a transparent background. */
+  drawings: HTMLImageElement[]
+}
+
+export const NO_ART: CoverArt = { hook: null, drawings: [] }
+
 /** A4 at 200 dpi. */
 export const COVER_PX = { width: 1654, height: 2339 }
 
@@ -149,8 +159,9 @@ export function drawCover(
   settings: CoverSettings,
   fallbackTitle: string,
   logo: HTMLImageElement | null,
-  figures: HTMLImageElement[] = [],
+  art: CoverArt = NO_ART,
 ) {
+  const hasArt = Boolean(art.hook || art.drawings.length)
   const height = Math.round((width * 297) / 210)
   canvas.width = width
   canvas.height = height
@@ -217,14 +228,14 @@ export function drawCover(
     }
     ctx.globalAlpha = 1
   }
-  network(110, 2, 208, figures.length ? 32 : 48, figures.length ? 18 : 26, 3)
+  network(110, 2, 208, hasArt ? 26 : 48, hasArt ? 16 : 26, 3)
   network(2, 140, 60, 200, 14, 8)
 
-  if (!figures.length) drawTriangle(ctx, mm, font, p, theme)
+  if (!hasArt) drawTriangle(ctx, mm, font, p, theme)
 
   ctx.fillStyle = p.accent
   ctx.globalAlpha = 0.3
-  if (!figures.length) {
+  if (!hasArt) {
     ctx.font = `italic ${font(400, 6)}`
     ctx.fillText('x + y + z = 180°', mm(158), mm(84))
   }
@@ -236,7 +247,7 @@ export function drawCover(
 
   // Winter
   if (settings.winter) drawWinter(ctx, mm, p)
-  if (figures.length) drawFigures(ctx, mm, figures, p)
+  if (hasArt) drawArt(ctx, mm, art, theme)
 
   // Logo and year
   if (logo) {
@@ -462,94 +473,110 @@ function drawTriangle(
   ctx.fillText('x°', mm(107), mm(108))
   ctx.fillText('y°', mm(170), mm(108))
 }
+type Rect = { x: number; y: number; w: number; h: number }
+
+/** True when the picture already has a transparent background (a cut-out cartoon or a drawing). */
+function isCutOut(img: HTMLImageElement) {
+  const probe = document.createElement('canvas')
+  probe.width = 16
+  probe.height = 16
+  const pctx = probe.getContext('2d', { willReadFrequently: true })
+  if (!pctx) return false
+  pctx.drawImage(img, 0, 0, 16, 16)
+  const d = pctx.getImageData(0, 0, 16, 16).data
+  let clear = 0
+  for (let i = 3; i < d.length; i += 4) if (d[i] < 20) clear += 1
+  return clear > 16
+}
+
+function fitInto(img: HTMLImageElement, slot: Rect, pad = 0): Rect {
+  const a = img.naturalWidth / Math.max(1, img.naturalHeight)
+  let w = slot.w - pad * 2
+  let h = w / a
+  if (h > slot.h - pad * 2) {
+    h = slot.h - pad * 2
+    w = h * a
+  }
+  return { x: slot.x + (slot.w - w) / 2, y: slot.y + (slot.h - h) / 2, w, h }
+}
+
 /**
- * Figures from the uploaded file, laid out in one white panel at the top right of the cover:
- * one figure fills it, two sit side by side, three use a large slot and two small ones.
+ * Pictures from the uploaded file in the top right of the cover, with no panel behind them.
+ * A fun picture (cartoon or photo) takes the large slot; line drawings sit straight on the background.
  */
-function drawFigures(
-  ctx: CanvasRenderingContext2D,
-  mm: (v: number) => number,
-  figures: HTMLImageElement[],
-  p: Palette,
-) {
-  const list = figures.slice(0, 3)
-  const panel = { x: 84, y: 32, w: 114, h: 84 }
+function drawArt(ctx: CanvasRenderingContext2D, mm: (v: number) => number, art: CoverArt, theme: PageTheme) {
+  const area: Rect = { x: 84, y: 30, w: 116, h: 86 }
+  const gap = 5
+  const items: { img: HTMLImageElement; hook: boolean }[] = [
+    ...(art.hook ? [{ img: art.hook, hook: true }] : []),
+    ...art.drawings.map((img) => ({ img, hook: false })),
+  ].slice(0, 3)
 
-  ctx.save()
-  ctx.shadowColor = 'rgba(10,30,90,0.18)'
-  ctx.shadowBlur = mm(7)
-  ctx.shadowOffsetY = mm(2)
-  ctx.beginPath()
-  ctx.roundRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(panel.h), mm(6))
-  ctx.fillStyle = '#FFFFFF'
-  ctx.fill()
-  ctx.restore()
-  ctx.strokeStyle = p.cardBorder
-  ctx.lineWidth = mm(0.3)
-  ctx.stroke()
-
-  // Blue accent along the top edge, like the template's frame.
-  ctx.save()
-  ctx.beginPath()
-  ctx.roundRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(panel.h), mm(6))
-  ctx.clip()
-  ctx.fillStyle = '#2F6BFF'
-  ctx.fillRect(mm(panel.x), mm(panel.y), mm(panel.w), mm(1.2))
-  ctx.restore()
-
-  // Put the widest figure in the large slot.
-  const aspect = (img: HTMLImageElement) => img.naturalWidth / Math.max(1, img.naturalHeight)
-  const ordered = list.length === 3 ? [...list].sort((a, b) => aspect(b) - aspect(a)) : list
-
-  const inner = { x: panel.x + 5, y: panel.y + 6, w: panel.w - 10, h: panel.h - 10 }
-  const gap = 4
-  let slots: { x: number; y: number; w: number; h: number }[]
-  if (ordered.length === 1) {
-    slots = [inner]
-  } else if (ordered.length === 2) {
-    const w = (inner.w - gap) / 2
+  let slots: Rect[]
+  if (items.length === 1) {
+    slots = [area]
+  } else if (items.length === 2) {
+    const w = (area.w - gap) / 2
     slots = [
-      { x: inner.x, y: inner.y, w, h: inner.h },
-      { x: inner.x + w + gap, y: inner.y, w, h: inner.h },
+      { x: area.x, y: area.y, w, h: area.h },
+      { x: area.x + w + gap, y: area.y, w, h: area.h },
     ]
   } else {
-    const bigW = inner.w * 0.58
-    const smallW = inner.w - bigW - gap
-    const smallH = (inner.h - gap) / 2
+    // A wide photo gets more room than a tall cartoon.
+    const first = items[0].img
+    const wide = first.naturalWidth / Math.max(1, first.naturalHeight) > 1.2
+    const bigW = area.w * (wide ? 0.64 : 0.55)
+    const smallW = area.w - bigW - gap
+    const smallH = (area.h - gap) / 2
     slots = [
-      { x: inner.x, y: inner.y, w: bigW, h: inner.h },
-      { x: inner.x + bigW + gap, y: inner.y, w: smallW, h: smallH },
-      { x: inner.x + bigW + gap, y: inner.y + smallH + gap, w: smallW, h: smallH },
+      { x: area.x, y: area.y, w: bigW, h: area.h },
+      { x: area.x + bigW + gap, y: area.y, w: smallW, h: smallH },
+      { x: area.x + bigW + gap, y: area.y + smallH + gap, w: smallW, h: smallH },
     ]
   }
 
-  // Thin dividers between slots.
-  ctx.strokeStyle = '#E2EAF8'
-  ctx.lineWidth = mm(0.3)
-  ctx.beginPath()
-  if (slots.length >= 2) {
-    const x = slots[1].x - gap / 2
-    ctx.moveTo(mm(x), mm(inner.y + 2))
-    ctx.lineTo(mm(x), mm(inner.y + inner.h - 2))
-  }
-  if (slots.length === 3) {
-    const y = slots[2].y - gap / 2
-    ctx.moveTo(mm(slots[1].x + 2), mm(y))
-    ctx.lineTo(mm(slots[1].x + slots[1].w - 2), mm(y))
-  }
-  ctx.stroke()
-
-  ordered.forEach((img, i) => {
+  items.forEach(({ img, hook }, i) => {
     const slot = slots[i]
-    const pad = 2
-    const a = aspect(img)
-    let w = slot.w - pad * 2
-    let h = w / a
-    if (h > slot.h - pad * 2) {
-      h = slot.h - pad * 2
-      w = h * a
+    if (hook && !isCutOut(img)) {
+      // A photo or comic panel: white border, rounded corners and a slight tilt, like a printed snapshot.
+      const r = fitInto(img, slot, 4)
+      ctx.save()
+      ctx.translate(mm(r.x + r.w / 2), mm(r.y + r.h / 2))
+      ctx.rotate((-3 * Math.PI) / 180)
+      const border = 2
+      ctx.shadowColor = 'rgba(10,30,90,0.25)'
+      ctx.shadowBlur = mm(6)
+      ctx.shadowOffsetY = mm(2)
+      ctx.beginPath()
+      ctx.roundRect(mm(-r.w / 2 - border), mm(-r.h / 2 - border), mm(r.w + border * 2), mm(r.h + border * 2), mm(3))
+      ctx.fillStyle = '#FFFFFF'
+      ctx.fill()
+      ctx.shadowColor = 'transparent'
+      ctx.beginPath()
+      ctx.roundRect(mm(-r.w / 2), mm(-r.h / 2), mm(r.w), mm(r.h), mm(2))
+      ctx.clip()
+      ctx.drawImage(img, mm(-r.w / 2), mm(-r.h / 2), mm(r.w), mm(r.h))
+      ctx.restore()
+      return
     }
-    ctx.drawImage(img, mm(slot.x + (slot.w - w) / 2), mm(slot.y + (slot.h - h) / 2), mm(w), mm(h))
+
+    const r = fitInto(img, slot, hook ? 0 : 2)
+    ctx.save()
+    if (!hook && theme === 'dark') {
+      // Dark lines would disappear on the dark cover, so drawings get a soft light card there.
+      ctx.beginPath()
+      ctx.roundRect(mm(r.x - 3), mm(r.y - 3), mm(r.w + 6), mm(r.h + 6), mm(4))
+      ctx.fillStyle = 'rgba(255,255,255,0.92)'
+      ctx.fill()
+    }
+    if (hook) {
+      // Cut-out cartoon: a soft shadow that follows its outline, like a sticker.
+      ctx.shadowColor = 'rgba(10,30,90,0.22)'
+      ctx.shadowBlur = mm(4)
+      ctx.shadowOffsetY = mm(1.5)
+    }
+    ctx.drawImage(img, mm(r.x), mm(r.y), mm(r.w), mm(r.h))
+    ctx.restore()
   })
 }
 
@@ -665,10 +692,10 @@ export async function renderCoverJpeg(
   settings: CoverSettings,
   fallbackTitle: string,
   logo: HTMLImageElement | null,
-  figures: HTMLImageElement[] = [],
+  art: CoverArt = NO_ART,
 ): Promise<ArrayBuffer> {
   const canvas = document.createElement('canvas')
-  drawCover(canvas, COVER_PX.width, theme, settings, fallbackTitle, logo, figures)
+  drawCover(canvas, COVER_PX.width, theme, settings, fallbackTitle, logo, art)
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.93))
   if (!blob) throw new Error('Could not draw the cover.')
   return blob.arrayBuffer()

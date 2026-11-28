@@ -3,9 +3,11 @@ import { AppTabs, type AppTab } from './AppTabs'
 import { loadImage } from './compose'
 import {
   DEFAULT_COVER,
+  NO_ART,
   drawCover,
   loadCoverFonts,
   renderCoverJpeg,
+  type CoverArt,
   type CoverSettings,
 } from './coverDesign'
 import type { PageTheme } from './pdfDesign'
@@ -28,8 +30,12 @@ type PdfItem = {
   /** Cover text read from the file; the teacher can edit it. */
   coverText?: CoverText
   autoText?: CoverText
-  /** Figures cut out of the file's pages, for the cover. */
+  /** Clean line drawings cut out of the file's pages, best first. */
   figures?: HTMLImageElement[]
+  /** Cartoons, comics and real-life photos from the file, best first. */
+  hooks?: HTMLImageElement[]
+  /** Which set of pictures the cover uses; "Pick other pictures" moves to the next set. */
+  artSet?: number
   reading?: boolean
 }
 
@@ -43,6 +49,28 @@ const BACKGROUNDS: Record<PageTheme, { label: string; url: string }> = {
 const LOGOS: Record<PageTheme, string> = { light: lightLogoUrl, dark: darkLogoUrl }
 
 const FILE_LABEL = /^((session|lesson|unit|chapter|quiz|prep|sec|grade)\s*\d+|\d+\s*(prep|sec))$/i
+
+/** How many different picture sets a file offers. */
+function artSetCount(item: PdfItem, withHook: boolean) {
+  const hooks = withHook ? (item.hooks?.length ?? 0) : 0
+  const drawings = item.figures?.length ?? 0
+  const perSet = hooks ? 2 : 3
+  return Math.max(1, hooks, Math.ceil(drawings / perSet))
+}
+
+/** The pictures for one set: a fun picture (if any) plus line drawings, rotating through the file's pool. */
+function pickArt(item: PdfItem | null, withHook: boolean, usePictures: boolean): CoverArt {
+  if (!item || !usePictures) return NO_ART
+  const set = item.artSet ?? 0
+  const hooks = withHook ? (item.hooks ?? []) : []
+  const drawings = item.figures ?? []
+  const hook = hooks.length ? hooks[set % hooks.length] : null
+  const want = hook ? 2 : 3
+  if (drawings.length <= want) return { hook, drawings }
+  const start = (set * want) % drawings.length
+  const chosen = Array.from({ length: want }, (_, i) => drawings[(start + i) % drawings.length])
+  return { hook, drawings: chosen }
+}
 
 function same(a: string, b: string) {
   return a.toLowerCase().replace(/[^a-z0-9]+/g, '') === b.toLowerCase().replace(/[^a-z0-9]+/g, '')
@@ -119,6 +147,7 @@ export default function PageDesign({
   const [logos, setLogos] = useState<Partial<Record<PageTheme, HTMLImageElement>>>({})
   const [fontsReady, setFontsReady] = useState(false)
   const [useFigures, setUseFigures] = useState(true)
+  const [useHook, setUseHook] = useState(true)
   const coverCanvasRef = useRef<HTMLCanvasElement>(null)
   itemsRef.current = items
 
@@ -126,7 +155,8 @@ export default function PageDesign({
   /** The file whose cover is shown and edited. */
   const coverItem = selected ?? items[0] ?? null
   const coverText = coverItem?.coverText ?? autoCoverText(coverItem?.name ?? 'Revision', null)
-  const previewFigures = useFigures ? (coverItem?.figures ?? []) : []
+  const previewArt = pickArt(coverItem, useHook, useFigures)
+  const setCount = coverItem ? artSetCount(coverItem, useHook) : 1
 
   useEffect(() => {
     let alive = true
@@ -146,11 +176,11 @@ export default function PageDesign({
   useEffect(() => {
     const canvas = coverCanvasRef.current
     if (!coverOn || !canvas) return
-    drawCover(canvas, 420, theme, { ...cover, ...coverText }, coverText.title, logos[theme] ?? null, previewFigures)
-  }, [coverOn, theme, cover, coverText, previewFigures, logos, fontsReady])
+    drawCover(canvas, 420, theme, { ...cover, ...coverText }, coverText.title, logos[theme] ?? null, previewArt)
+  }, [coverOn, theme, cover, coverText, previewArt, logos, fontsReady])
 
   // Any change of design options makes earlier results out of date.
-  const optionsKey = JSON.stringify([theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures])
+  const optionsKey = JSON.stringify([theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook])
   const lastOptionsKey = useRef(optionsKey)
   useEffect(() => {
     if (lastOptionsKey.current === optionsKey) return
@@ -171,6 +201,24 @@ export default function PageDesign({
         return {
           ...item,
           coverText: next,
+          status: item.status === 'error' ? item.status : 'ready',
+          resultUrl: undefined,
+          resultSize: undefined,
+          progress: undefined,
+        }
+      }),
+    )
+  }
+
+  /** Moves this file's cover to the next set of pictures; only that file needs designing again. */
+  function nextArtSet(id: string) {
+    setItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item
+        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+        return {
+          ...item,
+          artSet: ((item.artSet ?? 0) + 1) % artSetCount(item, useHook),
           status: item.status === 'error' ? item.status : 'ready',
           resultUrl: undefined,
           resultSize: undefined,
@@ -243,16 +291,17 @@ export default function PageDesign({
       } catch {
         details = null
       }
-      const figures = details
-        ? (await Promise.all(details.figures.map((url) => loadImage(url).catch(() => null)))).filter(
-            (img): img is HTMLImageElement => img !== null,
-          )
-        : []
+      const toImages = async (urls: string[]) =>
+        (await Promise.all(urls.map((url) => loadImage(url).catch(() => null)))).filter(
+          (img): img is HTMLImageElement => img !== null,
+        )
+      const figures = details ? await toImages(details.figures) : []
+      const hooks = details ? await toImages(details.hooks) : []
       const text = autoCoverText(item.name, details)
       setItems((prev) =>
         prev.map((it) =>
           it.id === item.id
-            ? { ...it, reading: false, figures, autoText: text, coverText: it.coverText ?? text }
+            ? { ...it, reading: false, figures, hooks, artSet: 0, autoText: text, coverText: it.coverText ?? text }
             : it,
         ),
       )
@@ -303,7 +352,7 @@ export default function PageDesign({
                     { ...cover, ...(item.coverText ?? autoCoverText(item.name, null)) },
                     item.name,
                     coverLogo,
-                    useFigures ? (item.figures ?? []) : [],
+                    pickArt(item, useHook, useFigures),
                   ),
                   replaceFirstPage: replaceFirst,
                 }
@@ -523,16 +572,31 @@ export default function PageDesign({
                       <strong>Filled in from &ldquo;{coverItem.name}&rdquo;</strong>
                       {coverItem.reading
                         ? ' · reading the pages…'
-                        : ` · ${(coverItem.figures ?? []).length} picture${(coverItem.figures ?? []).length === 1 ? '' : 's'} found`}
+                        : ` · ${(coverItem.figures ?? []).length} drawing${(coverItem.figures ?? []).length === 1 ? '' : 's'}${
+                            coverItem.hooks?.length
+                              ? ` and ${coverItem.hooks.length} fun picture${coverItem.hooks.length === 1 ? '' : 's'}`
+                              : ''
+                          } found`}
                     </p>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={!coverItem.autoText || busy}
-                      onClick={() => coverItem.autoText && setFileCover(coverItem.id, coverItem.autoText)}
-                    >
-                      Read from file again
-                    </button>
+                    <div className="design-source-actions">
+                      <button
+                        type="button"
+                        className="btn primary"
+                        disabled={coverItem.reading || !useFigures || setCount < 2 || busy}
+                        onClick={() => nextArtSet(coverItem.id)}
+                      >
+                        Pick other pictures
+                        {setCount > 1 && useFigures ? ` (${(coverItem.artSet ?? 0) + 1}/${setCount})` : ''}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!coverItem.autoText || busy}
+                        onClick={() => coverItem.autoText && setFileCover(coverItem.id, coverItem.autoText)}
+                      >
+                        Read text again
+                      </button>
+                    </div>
                     {items.length > 1 && (
                       <p className="hint">Each file gets its own cover. Select a file in the list to see or edit it.</p>
                     )}
@@ -611,6 +675,15 @@ export default function PageDesign({
                       onChange={(e) => setUseFigures(e.target.checked)}
                     />
                     Use pictures from the file (otherwise a drawn triangle)
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={useHook}
+                      disabled={!useFigures}
+                      onChange={(e) => setUseHook(e.target.checked)}
+                    />
+                    Add a fun picture (cartoon or real-life photo) when the file has one
                   </label>
                   <label>
                     <input

@@ -8,14 +8,17 @@ export type PdfDetails = {
   title: string
   /** Main heading of each page (after the title page), in order, without repeats. */
   topics: string[]
-  /** Figures cut out of the pages, as PNG data URLs. */
+  /** Clean line drawings cut out of the pages (transparent PNG data URLs), best first. */
   figures: string[]
+  /** Eye-catching pictures (cartoons, comics, real-life photos) as PNG data URLs, best first. */
+  hooks: string[]
 }
 
 type Line = { text: string; size: number; top: number }
 
 const MAX_PAGES = 30
-const MAX_FIGURES = 3
+const MAX_FIGURES = 9
+const MAX_HOOKS = 4
 
 /** Reads the title, topic headings and a few figures from a PDF, in the browser. */
 export async function readPdfDetails(data: ArrayBuffer): Promise<PdfDetails> {
@@ -43,8 +46,8 @@ export async function readPdfDetails(data: ArrayBuffer): Promise<PdfDetails> {
       if (topics.length >= 10) break
     }
 
-    const figures = await pickFigures(pages)
-    return { title, topics, figures }
+    const { figures, hooks } = await pickFigures(pages)
+    return { title, topics, figures, hooks }
   } finally {
     await task.destroy()
   }
@@ -153,31 +156,37 @@ function pickHeading(lines: Line[]) {
 
 /* ---------------- figures ---------------- */
 
-type Box = { page: number; x: number; y: number; w: number; h: number; score: number }
+type Box = { page: number; x: number; y: number; w: number; h: number; score: number; small: boolean }
 
-async function pickFigures(pages: PDFPageProxy[]): Promise<string[]> {
+async function pickFigures(pages: PDFPageProxy[]): Promise<{ figures: string[]; hooks: string[] }> {
   const boxes: Box[] = []
   for (let index = 0; index < pages.length; index += 1) {
     const found = await imageBoxes(pages[index], index)
     found.sort((a, b) => b.score - a.score)
-    boxes.push(...found.slice(0, 2))
+    boxes.push(...found.filter((b) => !b.small).slice(0, 6), ...found.filter((b) => b.small).slice(0, 4))
   }
-  // Prefer pages after the title page, then the largest figure-like images.
+  // Prefer pages after the title page, then the largest pictures.
   boxes.sort((a, b) => (a.page === 0 ? 1 : 0) - (b.page === 0 ? 1 : 0) || b.score - a.score)
 
-  // Clean up the best candidates, then keep the most drawing-like ones that are whole.
-  const cut: (Figure & { rank: number; page: number })[] = []
-  for (const box of boxes.slice(0, 16)) {
+  // Clean up the candidates. Whole line drawings and cartoon-style pictures are kept; the rest is dropped.
+  const drawings: (Figure & { rank: number })[] = []
+  const hooks: (Figure & { rank: number })[] = []
+  const candidates = [...boxes.filter((b) => !b.small).slice(0, 45), ...boxes.filter((b) => b.small).slice(0, 20)]
+  for (const box of candidates) {
     const figure = await cropFigure(pages[box.page], box)
-    if (!figure || figure.cutOff || figure.notDrawing) continue
-    if (cut.some((other) => hashDistance(other.hash, figure.hash) < 10)) continue
-    cut.push({ ...figure, rank: figure.drawing + box.score, page: box.page })
+    if (!figure) continue
+    if (box.small && figure.kind !== 'hook') continue
+    const list = figure.kind === 'hook' ? hooks : drawings
+    if (figure.kind === 'none') continue
+    if ([...drawings, ...hooks].some((other) => hashDistance(other.hash, figure.hash) < 10)) continue
+    list.push({ ...figure, rank: figure.drawing + box.score })
   }
-  return cut
-    .sort((a, b) => b.rank - a.rank)
-    .slice(0, MAX_FIGURES)
-    .sort((a, b) => a.page - b.page)
-    .map((c) => c.url)
+  const best = (list: (Figure & { rank: number })[], max: number) =>
+    list
+      .sort((a, b) => b.rank - a.rank)
+      .slice(0, max)
+      .map((f) => f.url)
+  return { figures: best(drawings, MAX_FIGURES), hooks: best(hooks, MAX_HOOKS) }
 }
 
 async function imageBoxes(page: PDFPageProxy, index: number): Promise<Box[]> {
@@ -194,6 +203,12 @@ async function imageBoxes(page: PDFPageProxy, index: number): Promise<Box[]> {
     if (fn === OPS.save) stack.push(ctm)
     else if (fn === OPS.restore) ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0]
     else if (fn === OPS.transform) ctm = Util.transform(ctm, args as number[])
+    else if (fn === OPS.paintFormXObjectBegin) {
+      // Pictures inside a form use the form's own matrix.
+      stack.push(ctm)
+      const matrix = args[0] as number[] | null
+      if (matrix) ctm = Util.transform(ctm, matrix)
+    } else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0]
     else if (fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject) {
       const m = Util.transform(viewport.transform, ctm)
       const xs = [m[4], m[4] + m[0], m[4] + m[2], m[4] + m[0] + m[2]]
@@ -205,22 +220,22 @@ async function imageBoxes(page: PDFPageProxy, index: number): Promise<Box[]> {
       const share = (w * h) / pageArea
       const aspect = w / Math.max(h, 1)
       // Figure-like: a fair size, not a full-page scan, not a thin strip of text.
-      if (share < 0.02 || share > 0.5 || aspect < 0.45 || aspect > 2.6) continue
+      // Small pictures can only be cartoon hooks; line drawings need a fair size.
+      if (share < 0.002 || share > 0.6 || aspect < 0.35 || aspect > 3) continue
+      const small = share < 0.015
       const score = share * (1 - Math.min(0.8, Math.abs(Math.log(aspect / 1.3)) / 1.2))
-      boxes.push({ page: index, x, y, w, h, score })
+      boxes.push({ page: index, x, y, w, h, score, small })
     }
   }
   return boxes
 }
 
 type Figure = {
+  /** 'drawing' = line figure, 'hook' = cartoon or illustration, 'none' = text, cut, or a plain screenshot. */
+  kind: 'drawing' | 'hook' | 'none'
   url: string
   /** Coloured line work scores high, plain text scores low. */
   drawing: number
-  /** The drawing runs off the edge of the picture, so it would look cut. */
-  cutOff: boolean
-  /** Mostly text, a photo or a filled screenshot rather than a line drawing. */
-  notDrawing: boolean
   hash: boolean[]
 }
 
@@ -237,7 +252,8 @@ function isInk(r: number, g: number, b: number) {
  * trims the empty margin and makes the paper background transparent.
  */
 async function cropFigure(page: PDFPageProxy, box: Box): Promise<Figure | null> {
-  const scale = Math.min(3, 700 / Math.max(box.w, box.h))
+  // Small pictures are rendered larger so they stay sharp on the cover.
+  const scale = Math.min(box.small ? 9 : 3, 700 / Math.max(box.w, box.h))
   const viewport = page.getViewport({ scale })
   const canvas = document.createElement('canvas')
   canvas.width = Math.ceil(viewport.width)
@@ -272,6 +288,18 @@ async function cropFigure(page: PDFPageProxy, box: Box): Promise<Figure | null> 
     }
   }
   if (inkPixels < W * H * 0.01) return null
+
+  const hook = hookPicture(px, W, H, inkPixels)
+  if (hook) {
+    const out = document.createElement('canvas')
+    out.width = W
+    out.height = H
+    const octx = out.getContext('2d')
+    if (!octx) return null
+    clearWhiteSurround(img.data, W, H)
+    octx.putImageData(img, 0, 0)
+    return { kind: 'hook', url: out.toDataURL('image/png'), drawing: hook, hash: averageHash(octx, W, H) }
+  }
 
   // Join strokes that are close together, then find connected groups.
   const reach = Math.max(2, Math.round(Math.max(cw, ch) * 0.025))
@@ -417,11 +445,95 @@ async function cropFigure(page: PDFPageProxy, box: Box): Promise<Figure | null> 
     colourShare < 0.12
 
   return {
+    kind: cutOff || notDrawing ? 'none' : 'drawing',
     url: out.toDataURL('image/png'),
     drawing: colourShare - darkShare * 0.5 + longShare,
-    cutOff,
-    notDrawing,
     hash: averageHash(octx, out.width, out.height),
+  }
+}
+
+/**
+ * A cartoon, comic, illustration or real-life photo: the picture is well filled with colour,
+ * in more than one hue, and is not a block of text. Returns a score above 0, or 0 when it is not one.
+ */
+function hookPicture(px: Uint8ClampedArray, w: number, h: number, inkPixels: number) {
+  const fill = inkPixels / (w * h)
+  if (fill < 0.3) return 0
+  const hues = new Array(12).fill(0)
+  let coloured = 0
+  let dark = 0
+  let samples = 0
+  for (let i = 0; i < px.length; i += 4 * 5) {
+    const r = px[i]
+    const g = px[i + 1]
+    const b = px[i + 2]
+    const hi = Math.max(r, g, b)
+    const lo = Math.min(r, g, b)
+    samples += 1
+    if (hi < 90) dark += 1
+    if (hi - lo < 50 || hi < 70) continue
+    coloured += 1
+    let hue: number
+    if (hi === r) hue = ((g - b) / (hi - lo) + 6) % 6
+    else if (hi === g) hue = (b - r) / (hi - lo) + 2
+    else hue = (r - g) / (hi - lo) + 4
+    hues[Math.floor(hue * 2) % 12] += 1
+  }
+  if (!samples || !coloured) return 0
+  const colourShare = coloured / samples
+  const variety = hues.filter((n) => n / coloured > 0.04).length
+  const darkShare = dark / samples
+  if (colourShare < 0.2 || variety < 2 || darkShare > 0.6) return 0
+  return colourShare + variety / 12
+}
+
+/**
+ * Cartoons on a white page: makes the white around the character transparent (flood fill from
+ * the edges), so it looks like a sticker. White inside the character stays. Photos are left alone.
+ */
+function clearWhiteSurround(px: Uint8ClampedArray, w: number, h: number) {
+  const white = (i: number) => Math.min(px[i], px[i + 1], px[i + 2]) > 228
+  let border = 0
+  let whiteBorder = 0
+  for (let x = 0; x < w; x += 1) {
+    for (const y of [0, h - 1]) {
+      border += 1
+      if (white((y * w + x) * 4)) whiteBorder += 1
+    }
+  }
+  for (let y = 0; y < h; y += 1) {
+    for (const x of [0, w - 1]) {
+      border += 1
+      if (white((y * w + x) * 4)) whiteBorder += 1
+    }
+  }
+  if (whiteBorder / border < 0.6) return
+
+  const seen = new Uint8Array(w * h)
+  const stack: number[] = []
+  const push = (x: number, y: number) => {
+    const at = y * w + x
+    if (seen[at] || !white(at * 4)) return
+    seen[at] = 1
+    stack.push(at)
+  }
+  for (let x = 0; x < w; x += 1) {
+    push(x, 0)
+    push(x, h - 1)
+  }
+  for (let y = 0; y < h; y += 1) {
+    push(0, y)
+    push(w - 1, y)
+  }
+  while (stack.length) {
+    const at = stack.pop() as number
+    px[at * 4 + 3] = 0
+    const x = at % w
+    const y = (at - x) / w
+    if (x > 0) push(x - 1, y)
+    if (x < w - 1) push(x + 1, y)
+    if (y > 0) push(x, y - 1)
+    if (y < h - 1) push(x, y + 1)
   }
 }
 
