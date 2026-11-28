@@ -61,9 +61,10 @@ computer. Without this setup they are saved in the browser only.
 
 1. In Supabase, open **SQL Editor → New query**, paste `supabase/print_balance.sql`, change the
    passcode on its last line to your own, and press **Run**.
-2. Paste the **anon public** key from **Project Settings → API** into `src/supabaseConfig.ts`
-   and commit it. That key is meant to be public. Never use the `service_role` key or the
-   database password there. (Alternatively set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`
+2. Paste the **publishable** key (`sb_publishable_…`, or the older "anon public" key) from
+   **Project Settings → API Keys** into `src/supabaseConfig.ts` and commit it. That key is meant
+   to be public. Never use the secret key (`sb_secret_…`), the `service_role` key or the database
+   password there. (Alternatively set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`
    as environment variables, which take priority.)
 3. In the tab, type the passcode once per computer. To change the passcode later, run only the
    last statement of the SQL file again with the new one.

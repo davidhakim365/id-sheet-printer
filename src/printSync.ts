@@ -11,7 +11,10 @@ const url = ((import.meta.env.VITE_SUPABASE_URL as string | undefined) || SUPABA
 const anonKey = ((import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) || SUPABASE_ANON_KEY).trim()
 const passcodeKey = 'tayeh-design-print-passcode'
 
-export const syncConfigured = Boolean(url && anonKey)
+/** Secret keys must never be used in the website; treat one as "not configured". */
+const usableKey = Boolean(anonKey) && !anonKey.startsWith('sb_secret_')
+
+export const syncConfigured = Boolean(url && usableKey)
 
 export class WrongPasscodeError extends Error {
   constructor() {
@@ -26,7 +29,8 @@ async function rpc<T>(fn: string, body: Record<string, unknown>): Promise<T> {
       method: 'POST',
       headers: {
         apikey: anonKey,
-        Authorization: `Bearer ${anonKey}`,
+        // Older "anon" keys are JWTs and also go in Authorization; new sb_publishable_ keys do not.
+        ...(anonKey.startsWith('eyJ') ? { Authorization: `Bearer ${anonKey}` } : {}),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
