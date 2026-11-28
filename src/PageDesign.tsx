@@ -10,7 +10,18 @@ import {
   type CoverArt,
   type CoverSettings,
 } from './coverDesign'
+import { formatEgp } from './money'
 import type { PageTheme } from './pdfDesign'
+import {
+  ledgerCsv,
+  ledgerTotals,
+  loadLedger,
+  printCost,
+  saveLedger,
+  type PrintJob,
+  type PrintLedger,
+  type PrintSides,
+} from './printLedger'
 import darkBackgroundUrl from './assets/page-design/background-dark.jpg'
 import lightBackgroundUrl from './assets/page-design/background-light.jpg'
 import darkLogoUrl from './assets/page-design/logo-dark.png'
@@ -36,6 +47,10 @@ type PdfItem = {
   hooks?: HTMLImageElement[]
   /** Which set of pictures the cover uses; "Pick other pictures" moves to the next set. */
   artSet?: number
+  /** Print settings and the balance entry made when the file was marked as printed. */
+  sides: PrintSides
+  copies: number
+  jobId?: string
   reading?: boolean
 }
 
@@ -148,6 +163,9 @@ export default function PageDesign({
   const [fontsReady, setFontsReady] = useState(false)
   const [useFigures, setUseFigures] = useState(true)
   const [useHook, setUseHook] = useState(true)
+  const [ledger, setLedger] = useState<PrintLedger>(loadLedger)
+  const [ledgerSaved, setLedgerSaved] = useState(true)
+  const copiesId = useId()
   const coverCanvasRef = useRef<HTMLCanvasElement>(null)
   itemsRef.current = items
 
@@ -187,6 +205,81 @@ export default function PageDesign({
     lastOptionsKey.current = optionsKey
     resetResults()
   }, [optionsKey])
+
+  useEffect(() => {
+    setLedgerSaved(saveLedger(ledger))
+  }, [ledger])
+
+  /** Pages that will come out of the printer for this file (cover included). */
+  function printPages(item: PdfItem) {
+    if (item.status === 'done' && item.pages) return item.pages
+    const source = item.pages ?? 0
+    return source + (coverOn && !replaceFirst ? 1 : 0)
+  }
+
+  function updateJobs(change: (jobs: PrintJob[]) => PrintJob[]) {
+    setLedger((prev) => ({ ...prev, jobs: change(prev.jobs) }))
+  }
+
+  /** Ticking "Printed" adds the file's cost to the balance; unticking takes it out again. */
+  function setPrinted(item: PdfItem, printed: boolean) {
+    if (printed) {
+      const pages = printPages(item)
+      if (!pages) return
+      const { sheets, pricePerSheet, cost } = printCost(pages, item.sides, item.copies, ledger.prices)
+      const job: PrintJob = {
+        id: makeId(),
+        name: item.name,
+        pages,
+        sides: item.sides,
+        copies: item.copies,
+        sheets,
+        pricePerSheet,
+        cost,
+        printedAt: new Date().toISOString(),
+        paid: false,
+      }
+      updateJobs((jobs) => [job, ...jobs])
+      patch(item.id, { jobId: job.id })
+    } else {
+      const jobId = item.jobId
+      updateJobs((jobs) => jobs.filter((job) => job.id !== jobId))
+      patch(item.id, { jobId: undefined })
+    }
+  }
+
+  function setJobPaid(id: string, paid: boolean) {
+    const now = new Date().toISOString()
+    updateJobs((jobs) => jobs.map((job) => (job.id === id ? { ...job, paid, paidAt: paid ? now : undefined } : job)))
+  }
+
+  function removeJob(id: string) {
+    updateJobs((jobs) => jobs.filter((job) => job.id !== id))
+    setItems((prev) => prev.map((item) => (item.jobId === id ? { ...item, jobId: undefined } : item)))
+  }
+
+  function markAllPaid() {
+    const now = new Date().toISOString()
+    updateJobs((jobs) => jobs.map((job) => (job.paid ? job : { ...job, paid: true, paidAt: now })))
+  }
+
+  function setPrice(sides: PrintSides, value: string) {
+    const price = Number(value)
+    if (!Number.isFinite(price) || price < 0) return
+    setLedger((prev) => ({ ...prev, prices: { ...prev.prices, [sides]: price } }))
+  }
+
+  function downloadCsv() {
+    const blob = new Blob(['\ufeff' + ledgerCsv(ledger.jobs)], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `Print balance ${new Date().toISOString().slice(0, 10)}.csv`
+    document.body.append(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
 
   function setCoverField<K extends keyof CoverSettings>(key: K, value: CoverSettings[K]) {
     setCover((prev) => ({ ...prev, [key]: value }))
@@ -269,6 +362,8 @@ export default function PageDesign({
       pages: null,
       status: 'ready',
       reading: true,
+      sides: 'double',
+      copies: 1,
     }))
     setItems((prev) => [...prev, ...added])
     setSelectedId((current) => current ?? added[0].id)
@@ -399,6 +494,11 @@ export default function PageDesign({
   }
 
   const totalPages = items.reduce((sum, item) => sum + (item.pages ?? 0), 0)
+  const totals = ledgerTotals(ledger.jobs)
+  const printedCount = items.filter((item) => item.jobId).length
+  const plannedCost = items
+    .filter((item) => !item.jobId)
+    .reduce((sum, item) => sum + printCost(printPages(item), item.sides, item.copies, ledger.prices).cost, 0)
   const readyCount = items.filter((item) => item.status === 'ready').length
 
   return (
@@ -424,8 +524,8 @@ export default function PageDesign({
               <small>pages</small>
             </div>
             <div>
-              <span>A4</span>
-              <small>print size</small>
+              <span>{formatEgp(totals.due)}</span>
+              <small>balance due</small>
             </div>
           </div>
         </header>
@@ -707,10 +807,21 @@ export default function PageDesign({
 
         {items.length > 0 && (
           <section className="panel queue">
-            <h2>Files · {items.length}</h2>
+            <div className="design-files-head">
+              <h2>Files · {items.length}</h2>
+              <p className="hint">
+                Printed {printedCount} of {items.length}
+                {plannedCost > 0 ? ` · still to print: ${formatEgp(plannedCost)}` : ''}
+              </p>
+            </div>
             <ul className="card-list design-list">
-              {items.map((item) => (
-                <li key={item.id} data-selected={item.id === selectedId}>
+              {items.map((item) => {
+                const pages = printPages(item)
+                const estimate = printCost(pages, item.sides, item.copies, ledger.prices)
+                const job = ledger.jobs.find((j) => j.id === item.jobId)
+                const shown = job ?? estimate
+                return (
+                <li key={item.id} data-selected={item.id === selectedId} data-printed={Boolean(job)}>
                   <button
                     type="button"
                     className="design-file"
@@ -748,11 +859,168 @@ export default function PageDesign({
                       Remove
                     </button>
                   </div>
+                  <div className="design-print">
+                    <label className="design-print-field" htmlFor={`${copiesId}-${item.id}`}>
+                      Copies
+                      <input
+                        id={`${copiesId}-${item.id}`}
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        value={item.copies}
+                        disabled={Boolean(job)}
+                        onChange={(e) => patch(item.id, { copies: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
+                      />
+                    </label>
+                    <label className="design-print-field">
+                      Sides
+                      <select
+                        value={item.sides}
+                        disabled={Boolean(job)}
+                        onChange={(e) => patch(item.id, { sides: e.target.value as PrintSides })}
+                      >
+                        <option value="double">Two-sided ({formatEgp(ledger.prices.double)} / sheet)</option>
+                        <option value="single">One-sided ({formatEgp(ledger.prices.single)} / sheet)</option>
+                      </select>
+                    </label>
+                    <p className="design-print-cost">
+                      {pages ? (
+                        <>
+                          {pages} pages × {job?.copies ?? item.copies} = {shown.sheets} sheet{shown.sheets === 1 ? '' : 's'} ·{' '}
+                          <strong>{formatEgp(shown.cost)}</strong>
+                        </>
+                      ) : (
+                        'Counting pages…'
+                      )}
+                    </p>
+                    <label className="design-printed">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(job)}
+                        disabled={!pages || Boolean(job?.paid)}
+                        title={job?.paid ? 'Already paid — remove it from the balance below to undo' : undefined}
+                        onChange={(e) => setPrinted(item, e.target.checked)}
+                      />
+                      Printed
+                    </label>
+                  </div>
                 </li>
-              ))}
+                )
+              })}
             </ul>
           </section>
         )}
+
+        <section className="panel print-balance">
+          <div className="design-files-head">
+            <h2>Print cost &amp; balance</h2>
+            <div className="print-prices">
+              <label className="design-print-field">
+                Two-sided, per sheet
+                <input
+                  type="number"
+                  min={0}
+                  step={0.05}
+                  value={ledger.prices.double}
+                  onChange={(e) => setPrice('double', e.target.value)}
+                />
+              </label>
+              <label className="design-print-field">
+                One-sided, per sheet
+                <input
+                  type="number"
+                  min={0}
+                  step={0.05}
+                  value={ledger.prices.single}
+                  onChange={(e) => setPrice('single', e.target.value)}
+                />
+              </label>
+            </div>
+          </div>
+
+          <div className="money-summary print-summary">
+            <div data-tone="owed">
+              <span>{formatEgp(totals.due)}</span>
+              <small>Balance due</small>
+            </div>
+            <div data-tone="in">
+              <span>{formatEgp(totals.printed)}</span>
+              <small>Total printed</small>
+            </div>
+            <div data-tone="saved">
+              <span>{formatEgp(totals.paid)}</span>
+              <small>Paid</small>
+            </div>
+            <div>
+              <span>{totals.sheets}</span>
+              <small>Sheets printed</small>
+            </div>
+          </div>
+
+          {ledger.jobs.length ? (
+            <>
+              <div className="print-table-wrap">
+                <table className="print-table">
+                  <thead>
+                    <tr>
+                      <th>Date</th>
+                      <th>File</th>
+                      <th>Pages</th>
+                      <th>Sides</th>
+                      <th>Copies</th>
+                      <th>Sheets</th>
+                      <th>Cost</th>
+                      <th>Paid</th>
+                      <th>
+                        <span className="sr-only">Remove</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {ledger.jobs.map((job) => (
+                      <tr key={job.id} data-paid={job.paid}>
+                        <td>{new Date(job.printedAt).toLocaleDateString('en-GB')}</td>
+                        <td className="print-file">{job.name}</td>
+                        <td>{job.pages}</td>
+                        <td>{job.sides === 'double' ? 'Two-sided' : 'One-sided'}</td>
+                        <td>{job.copies}</td>
+                        <td>{job.sheets}</td>
+                        <td className="print-money">{formatEgp(job.cost)}</td>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label={`${job.name} paid`}
+                            checked={job.paid}
+                            onChange={(e) => setJobPaid(job.id, e.target.checked)}
+                          />
+                        </td>
+                        <td>
+                          <button type="button" className="danger-text design-remove" onClick={() => removeJob(job.id)}>
+                            Remove
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="print-row">
+                <button type="button" className="btn primary" disabled={!totals.due} onClick={markAllPaid}>
+                  Mark all as paid
+                </button>
+                <button type="button" className="btn" onClick={downloadCsv}>
+                  Download as CSV
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="empty">No printed files yet. Tick &ldquo;Printed&rdquo; on a file and its cost is added here.</p>
+          )}
+          {!ledgerSaved && (
+            <p className="hint warn">This browser is not saving the balance (private window?). Download it as CSV to keep it.</p>
+          )}
+        </section>
 
         <section className="panel preview">
           <h2>Preview{selected ? ` · ${selected.name}` : ''}</h2>

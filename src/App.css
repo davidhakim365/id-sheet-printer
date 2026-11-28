@@ -1543,3 +1543,174 @@ code {
   flex-wrap: wrap;
   gap: 0.5rem;
 }
+
+.design-files-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.design-files-head h2 {
+  margin: 0;
+}
+
+.design-list li[data-printed='true'] {
+  background: linear-gradient(160deg, #eefaf4, #fff);
+}
+
+.design-print {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: center;
+  padding-top: 0.6rem;
+  border-top: 1px dashed var(--line);
+}
+
+.design-print-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.design-print-field input,
+.design-print-field select {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: #fbfcfe;
+  color: var(--ink);
+  padding: 0.4rem 0.55rem;
+  font: inherit;
+  font-weight: 500;
+}
+
+.design-print-field input[type='number'] {
+  width: 4.6rem;
+}
+
+.design-print-field input:disabled,
+.design-print-field select:disabled {
+  opacity: 0.6;
+}
+
+.design-print-cost {
+  margin: 0;
+  flex: 1 1 12rem;
+  font-size: 0.88rem;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.design-print-cost strong {
+  color: var(--ink);
+}
+
+.design-printed {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #fff;
+  font-size: 0.88rem;
+  font-weight: 650;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+.design-printed:has(input:checked) {
+  border-color: var(--accent);
+  background: #e8f8f1;
+  color: var(--accent-deep);
+}
+
+.print-prices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+}
+
+.print-prices input[type='number'] {
+  width: 5rem;
+}
+
+@media (min-width: 720px) {
+  .money-summary.print-summary {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .money-summary.print-summary div:nth-child(n) {
+    grid-column: auto;
+  }
+}
+
+.print-table-wrap {
+  overflow-x: auto;
+  margin-bottom: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fff;
+}
+
+.print-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.print-table th,
+.print-table td {
+  padding: 0.6rem 0.75rem;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+
+.print-table th {
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: #f7f9fd;
+}
+
+.print-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.print-table tr[data-paid='true'] td {
+  color: var(--muted);
+}
+
+.print-table .print-file {
+  white-space: normal;
+  min-width: 10rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.print-table .print-money {
+  font-weight: 650;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
