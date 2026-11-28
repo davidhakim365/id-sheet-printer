@@ -44,6 +44,16 @@ npx netlify deploy --prod --dir=dist
 
 Images still stay in each visitor’s browser; nothing is uploaded to a server.
 
+## Tayeh Design and Print tab
+
+Upload any PDF (session notes, quizzes, revision booklets) and download it as A4 pages on the
+MasterMathematics template: each page is fitted inside the template's white area, with an optional
+faint MT logo watermark and the note app's white page box removed. Light and dark backgrounds.
+An optional front cover can replace page 1 or be added before it. Its title, topics and pictures are
+read from each uploaded file (with `pdfjs-dist`) and can be edited before designing.
+
+Everything runs in the browser with `pdf-lib`; the template images live in `src/assets/page-design/`.
+
 ## Print workflow
 
 1. Add front images in the order you want them printed.

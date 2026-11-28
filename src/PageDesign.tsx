@@ -1,0 +1,699 @@
+import { useEffect, useId, useRef, useState, type DragEvent } from 'react'
+import { AppTabs, type AppTab } from './AppTabs'
+import { loadImage } from './compose'
+import {
+  DEFAULT_COVER,
+  drawCover,
+  loadCoverFonts,
+  renderCoverJpeg,
+  type CoverSettings,
+} from './coverDesign'
+import type { PageTheme } from './pdfDesign'
+import darkBackgroundUrl from './assets/page-design/background-dark.jpg'
+import lightBackgroundUrl from './assets/page-design/background-light.jpg'
+import darkLogoUrl from './assets/page-design/logo-dark.png'
+import lightLogoUrl from './assets/page-design/logo-light.png'
+import watermarkUrl from './assets/page-design/watermark.png'
+
+type PdfItem = {
+  id: string
+  name: string
+  file: File
+  pages: number | null
+  status: 'ready' | 'working' | 'done' | 'error'
+  progress?: { done: number; total: number }
+  resultUrl?: string
+  resultSize?: number
+  error?: string
+  /** Cover text read from the file; the teacher can edit it. */
+  coverText?: CoverText
+  autoText?: CoverText
+  /** Figures cut out of the file's pages, for the cover. */
+  figures?: HTMLImageElement[]
+  reading?: boolean
+}
+
+type CoverText = Pick<CoverSettings, 'kicker' | 'title' | 'subtitle' | 'topics'>
+
+const BACKGROUNDS: Record<PageTheme, { label: string; url: string }> = {
+  light: { label: 'Light', url: lightBackgroundUrl },
+  dark: { label: 'Dark', url: darkBackgroundUrl },
+}
+
+const LOGOS: Record<PageTheme, string> = { light: lightLogoUrl, dark: darkLogoUrl }
+
+const FILE_LABEL = /^((session|lesson|unit|chapter|quiz|prep|sec|grade)\s*\d+|\d+\s*(prep|sec))$/i
+
+function same(a: string, b: string) {
+  return a.toLowerCase().replace(/[^a-z0-9]+/g, '') === b.toLowerCase().replace(/[^a-z0-9]+/g, '')
+}
+
+/**
+ * Builds the cover text from the file name ("Session 12 - Pythagoras - Print")
+ * and what was read from the pages (title page text, page headings).
+ */
+function autoCoverText(fileName: string, details: { title: string; topics: string[] } | null): CoverText {
+  const parts = fileName
+    .split(/\s+-\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part && !/^print$/i.test(part))
+  const labels = parts.filter((part) => FILE_LABEL.test(part))
+  const rest = parts.filter((part) => !FILE_LABEL.test(part))
+  const pageTitle = details?.title ?? ''
+  const title = rest[rest.length - 1] || pageTitle || labels.join(' ') || fileName
+  const kickerParts = [...labels, ...rest.slice(0, -1)].filter((part) => !same(part, title))
+  const topics = [...(pageTitle ? [pageTitle] : []), ...(details?.topics ?? [])].filter(
+    (topic, index, all) => !same(topic, title) && all.findIndex((t) => same(t, topic)) === index,
+  )
+  return {
+    kicker: kickerParts.join(' · ') || 'Mathematics',
+    title,
+    subtitle: kickerParts.length ? 'Mathematics' : '',
+    topics: topics.slice(0, 10).join('\n'),
+  }
+}
+
+function makeId() {
+  return crypto.randomUUID()
+}
+
+function baseName(name: string) {
+  return name.replace(/\.pdf$/i, '').replace(/\s*-\s*print\s*$/i, '')
+}
+
+function formatSize(bytes: number) {
+  return bytes >= 1_000_000 ? `${(bytes / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1000))} KB`
+}
+
+async function fetchBytes(url: string) {
+  const res = await fetch(url)
+  if (!res.ok) throw new Error('Could not load the template image.')
+  return res.arrayBuffer()
+}
+
+const loadEngine = () => import('./pdfDesign')
+
+export default function PageDesign({
+  tab,
+  onTab,
+}: {
+  tab: AppTab
+  onTab: (tab: AppTab) => void
+}) {
+  const [items, setItems] = useState<PdfItem[]>([])
+  const [theme, setTheme] = useState<PageTheme>('light')
+  const [watermark, setWatermark] = useState(true)
+  const [removeWhiteBox, setRemoveWhiteBox] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [dragOver, setDragOver] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const itemsRef = useRef(items)
+  const watermarkId = useId()
+  const whiteBoxId = useId()
+  const coverId = useId()
+  const [coverOn, setCoverOn] = useState(false)
+  const [replaceFirst, setReplaceFirst] = useState(true)
+  const [cover, setCover] = useState<CoverSettings>(DEFAULT_COVER)
+  const [logos, setLogos] = useState<Partial<Record<PageTheme, HTMLImageElement>>>({})
+  const [fontsReady, setFontsReady] = useState(false)
+  const [useFigures, setUseFigures] = useState(true)
+  const coverCanvasRef = useRef<HTMLCanvasElement>(null)
+  itemsRef.current = items
+
+  const selected = items.find((item) => item.id === selectedId) ?? null
+  /** The file whose cover is shown and edited. */
+  const coverItem = selected ?? items[0] ?? null
+  const coverText = coverItem?.coverText ?? autoCoverText(coverItem?.name ?? 'Revision', null)
+  const previewFigures = useFigures ? (coverItem?.figures ?? []) : []
+
+  useEffect(() => {
+    let alive = true
+    Promise.all([loadImage(lightLogoUrl), loadImage(darkLogoUrl)])
+      .then(([light, dark]) => {
+        if (alive) setLogos({ light, dark })
+      })
+      .catch(() => undefined)
+    void loadCoverFonts().then(() => {
+      if (alive) setFontsReady(true)
+    })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const canvas = coverCanvasRef.current
+    if (!coverOn || !canvas) return
+    drawCover(canvas, 420, theme, { ...cover, ...coverText }, coverText.title, logos[theme] ?? null, previewFigures)
+  }, [coverOn, theme, cover, coverText, previewFigures, logos, fontsReady])
+
+  // Any change of design options makes earlier results out of date.
+  const optionsKey = JSON.stringify([theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures])
+  const lastOptionsKey = useRef(optionsKey)
+  useEffect(() => {
+    if (lastOptionsKey.current === optionsKey) return
+    lastOptionsKey.current = optionsKey
+    resetResults()
+  }, [optionsKey])
+
+  function setCoverField<K extends keyof CoverSettings>(key: K, value: CoverSettings[K]) {
+    setCover((prev) => ({ ...prev, [key]: value }))
+  }
+
+  /** Edits the cover text of one file; only that file needs designing again. */
+  function setFileCover(id: string, next: CoverText) {
+    setItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== id) return item
+        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+        return {
+          ...item,
+          coverText: next,
+          status: item.status === 'error' ? item.status : 'ready',
+          resultUrl: undefined,
+          resultSize: undefined,
+          progress: undefined,
+        }
+      }),
+    )
+  }
+
+  function setTextField(key: keyof CoverText, value: string) {
+    if (coverItem) setFileCover(coverItem.id, { ...coverText, [key]: value })
+  }
+
+  useEffect(() => {
+    return () => {
+      for (const item of itemsRef.current) if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+    }
+  }, [])
+
+  function patch(id: string, next: Partial<PdfItem>) {
+    setItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...next } : item)))
+  }
+
+  function resetResults() {
+    setItems((prev) =>
+      prev.map((item) => {
+        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+        return item.status === 'error'
+          ? item
+          : { ...item, status: 'ready', resultUrl: undefined, resultSize: undefined, progress: undefined }
+      }),
+    )
+  }
+
+  async function addFiles(list: FileList | File[] | null) {
+    const files = Array.from(list ?? []).filter(
+      (file) => file.type === 'application/pdf' || /\.pdf$/i.test(file.name),
+    )
+    if (!files.length) {
+      if (list && Array.from(list).length) setError('Only PDF files can be designed.')
+      return
+    }
+    setError(null)
+    const added: PdfItem[] = files.map((file) => ({
+      id: makeId(),
+      name: baseName(file.name),
+      file,
+      pages: null,
+      status: 'ready',
+    }))
+    setItems((prev) => [...prev, ...added])
+    setSelectedId((current) => current ?? added[0].id)
+
+    const { countPdfPages } = await loadEngine()
+    for (const item of added) {
+      try {
+        patch(item.id, { pages: await countPdfPages(await item.file.arrayBuffer()) })
+      } catch {
+        patch(item.id, { status: 'error', error: 'This PDF could not be opened.' })
+      }
+    }
+
+    // Read the title, headings and figures for the front cover.
+    const { readPdfDetails } = await import('./pdfRead')
+    for (const item of added) {
+      patch(item.id, { reading: true })
+      let details: Awaited<ReturnType<typeof readPdfDetails>> | null = null
+      try {
+        details = await readPdfDetails(await item.file.arrayBuffer())
+      } catch {
+        details = null
+      }
+      const figures = details
+        ? (await Promise.all(details.figures.map((url) => loadImage(url).catch(() => null)))).filter(
+            (img): img is HTMLImageElement => img !== null,
+          )
+        : []
+      const text = autoCoverText(item.name, details)
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === item.id
+            ? { ...it, reading: false, figures, autoText: text, coverText: it.coverText ?? text }
+            : it,
+        ),
+      )
+    }
+  }
+
+  function removeItem(id: string) {
+    setItems((prev) => {
+      const target = prev.find((item) => item.id === id)
+      if (target?.resultUrl) URL.revokeObjectURL(target.resultUrl)
+      const next = prev.filter((item) => item.id !== id)
+      if (selectedId === id) setSelectedId(next[0]?.id ?? null)
+      return next
+    })
+  }
+
+  function clearAll() {
+    for (const item of items) if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
+    setItems([])
+    setSelectedId(null)
+    setError(null)
+  }
+
+  async function designAll() {
+    const queue = items.filter((item) => item.status === 'ready')
+    if (!queue.length) return
+    setBusy(true)
+    setError(null)
+    try {
+      const [{ designPdf }, background, mark, coverLogo] = await Promise.all([
+        loadEngine(),
+        fetchBytes(BACKGROUNDS[theme].url),
+        watermark ? fetchBytes(watermarkUrl) : Promise.resolve(null),
+        coverOn ? (logos[theme] ?? loadImage(LOGOS[theme]).catch(() => null)) : Promise.resolve(null),
+        coverOn ? loadCoverFonts() : Promise.resolve(),
+      ])
+      for (const item of queue) {
+        patch(item.id, { status: 'working', progress: { done: 0, total: item.pages ?? 0 } })
+        try {
+          const result = await designPdf(await item.file.arrayBuffer(), {
+            background,
+            watermark: mark,
+            removeWhiteBox,
+            cover: coverOn
+              ? {
+                  jpeg: await renderCoverJpeg(
+                    theme,
+                    { ...cover, ...(item.coverText ?? autoCoverText(item.name, null)) },
+                    item.name,
+                    coverLogo,
+                    useFigures ? (item.figures ?? []) : [],
+                  ),
+                  replaceFirstPage: replaceFirst,
+                }
+              : null,
+            onProgress: (done, total) => patch(item.id, { progress: { done, total } }),
+          })
+          const blob = new Blob([result.bytes as BlobPart], { type: 'application/pdf' })
+          patch(item.id, {
+            status: 'done',
+            resultUrl: URL.createObjectURL(blob),
+            resultSize: blob.size,
+            pages: result.pages,
+          })
+          setSelectedId((current) => current ?? item.id)
+        } catch (err) {
+          patch(item.id, {
+            status: 'error',
+            error: err instanceof Error ? err.message : 'Could not design this PDF.',
+          })
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start the design.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function download(item: PdfItem) {
+    if (!item.resultUrl) return
+    // The result URL stays alive while the file is listed, so the browser keeps the file name.
+    const link = document.createElement('a')
+    link.href = item.resultUrl
+    link.download = `${item.name} - A4 ${BACKGROUNDS[theme].label}.pdf`
+    document.body.append(link)
+    link.click()
+    link.remove()
+  }
+
+  function onDrop(event: DragEvent) {
+    event.preventDefault()
+    setDragOver(false)
+    void addFiles(event.dataTransfer.files)
+  }
+
+  const totalPages = items.reduce((sum, item) => sum + (item.pages ?? 0), 0)
+  const readyCount = items.filter((item) => item.status === 'ready').length
+
+  return (
+    <div className="app">
+      <div className="screen-ui">
+        <AppTabs value={tab} onChange={onTab} />
+        <header className="hero">
+          <div className="hero-copy">
+            <p className="brand">Tayeh Design and Print</p>
+            <h1>Put your template behind any PDF and get print-ready A4 pages.</h1>
+            <p className="lede">
+              Upload session notes or quizzes. Every page is fitted inside the template&rsquo;s white
+              area, with the logo watermark behind it. Files stay in your browser.
+            </p>
+          </div>
+          <div className="hero-stats" aria-hidden="true">
+            <div>
+              <span>{items.length}</span>
+              <small>PDF files</small>
+            </div>
+            <div>
+              <span>{totalPages}</span>
+              <small>pages</small>
+            </div>
+            <div>
+              <span>A4</span>
+              <small>print size</small>
+            </div>
+          </div>
+        </header>
+
+        <section className="panel actions">
+          <div
+            className="design-drop"
+            data-over={dragOver}
+            onDragOver={(event) => {
+              event.preventDefault()
+              setDragOver(true)
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={onDrop}
+          >
+            <p>
+              <strong>Drop PDF files here</strong> or
+            </p>
+            <button type="button" className="btn primary" onClick={() => inputRef.current?.click()}>
+              Choose PDFs
+            </button>
+          </div>
+
+          <div className="design-options">
+            <fieldset className="design-themes">
+              <legend>Background</legend>
+              {(Object.keys(BACKGROUNDS) as PageTheme[]).map((key) => (
+                <label key={key} data-active={theme === key}>
+                  <input
+                    type="radio"
+                    name="page-design-theme"
+                    value={key}
+                    checked={theme === key}
+                    onChange={() => setTheme(key)}
+                  />
+                  <img src={BACKGROUNDS[key].url} alt="" />
+                  <span>{BACKGROUNDS[key].label}</span>
+                </label>
+              ))}
+            </fieldset>
+
+            <div className="toggles design-toggles">
+              <label htmlFor={watermarkId}>
+                <input
+                  id={watermarkId}
+                  type="checkbox"
+                  checked={watermark}
+                  onChange={(e) => setWatermark(e.target.checked)}
+                />
+                Add the MT logo as a faint watermark
+              </label>
+              <label htmlFor={whiteBoxId}>
+                <input
+                  id={whiteBoxId}
+                  type="checkbox"
+                  checked={removeWhiteBox}
+                  onChange={(e) => setRemoveWhiteBox(e.target.checked)}
+                />
+                Remove the white box behind each page
+              </label>
+            </div>
+          </div>
+
+          <div className="print-row">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!readyCount || busy}
+              onClick={() => void designAll()}
+            >
+              {busy ? 'Designing…' : readyCount ? `Design ${readyCount} PDF${readyCount === 1 ? '' : 's'}` : 'Design PDFs'}
+            </button>
+            <button type="button" className="btn danger" onClick={clearAll} disabled={!items.length || busy}>
+              Clear all
+            </button>
+            {error && <p className="hint warn">{error}</p>}
+          </div>
+
+          <ol className="howto">
+            <li>Add one or more PDFs (session notes, quizzes, revision booklets).</li>
+            <li>Pick the light or dark background. Turn on the front cover to build one from the file.</li>
+            <li>Design, check the preview, then download and print at 100% on A4.</li>
+          </ol>
+
+          <input
+            ref={inputRef}
+            type="file"
+            accept="application/pdf,.pdf"
+            multiple
+            hidden
+            onChange={(e) => {
+              void addFiles(e.target.files)
+              e.target.value = ''
+            }}
+          />
+        </section>
+
+
+        <section className="panel design-cover">
+          <div className="design-cover-head">
+            <h2>Front cover</h2>
+            <label className="design-switch" htmlFor={coverId}>
+              <input
+                id={coverId}
+                type="checkbox"
+                role="switch"
+                checked={coverOn}
+                onChange={(e) => setCoverOn(e.target.checked)}
+              />
+              <span>{coverOn ? 'On' : 'Off'}</span>
+            </label>
+          </div>
+
+          {!coverOn ? (
+            <p className="empty">No cover — the PDF keeps its own first page. Turn this on to design one.</p>
+          ) : (
+            <div className="design-cover-body">
+              <div className="design-cover-form">
+                <fieldset className="design-segment">
+                  <legend>Cover page</legend>
+                  <label data-active={replaceFirst}>
+                    <input
+                      type="radio"
+                      name="page-design-cover-mode"
+                      checked={replaceFirst}
+                      onChange={() => setReplaceFirst(true)}
+                    />
+                    Replace page 1
+                  </label>
+                  <label data-active={!replaceFirst}>
+                    <input
+                      type="radio"
+                      name="page-design-cover-mode"
+                      checked={!replaceFirst}
+                      onChange={() => setReplaceFirst(false)}
+                    />
+                    Add before page 1
+                  </label>
+                </fieldset>
+
+                {coverItem ? (
+                  <div className="design-source">
+                    <p>
+                      <strong>Filled in from &ldquo;{coverItem.name}&rdquo;</strong>
+                      {coverItem.reading
+                        ? ' · reading the pages…'
+                        : ` · ${(coverItem.figures ?? []).length} picture${(coverItem.figures ?? []).length === 1 ? '' : 's'} found`}
+                    </p>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!coverItem.autoText || busy}
+                      onClick={() => coverItem.autoText && setFileCover(coverItem.id, coverItem.autoText)}
+                    >
+                      Read from file again
+                    </button>
+                    {items.length > 1 && (
+                      <p className="hint">Each file gets its own cover. Select a file in the list to see or edit it.</p>
+                    )}
+                  </div>
+                ) : (
+                  <p className="hint">
+                    Add a PDF and its title, topics and pictures are taken from the file. You can still change them here.
+                  </p>
+                )}
+
+                <label className="field">
+                  <span>Title</span>
+                  <textarea
+                    className="design-title-input"
+                    rows={2}
+                    value={coverText.title}
+                    disabled={!coverItem}
+                    onChange={(e) => setTextField('title', e.target.value)}
+                  />
+                </label>
+                <div className="design-field-row">
+                  <label className="field">
+                    <span>Line above title</span>
+                    <input
+                      value={coverText.kicker}
+                      disabled={!coverItem}
+                      onChange={(e) => setTextField('kicker', e.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Line under title</span>
+                    <input
+                      value={coverText.subtitle}
+                      disabled={!coverItem}
+                      placeholder="Mathematics · Algebra & Geometry"
+                      onChange={(e) => setTextField('subtitle', e.target.value)}
+                    />
+                  </label>
+                </div>
+                <label className="field">
+                  <span>Topics</span>
+                  <textarea
+                    className="design-topics-input"
+                    rows={6}
+                    value={coverText.topics}
+                    disabled={!coverItem}
+                    onChange={(e) => setTextField('topics', e.target.value)}
+                  />
+                </label>
+                <p className="hint">
+                  Taken from the page headings. One topic per line; a line ending in &ldquo;:&rdquo; starts a second card.
+                </p>
+                <div className="design-field-row">
+                  <label className="field">
+                    <span>Teacher</span>
+                    <input value={cover.teacher} onChange={(e) => setCoverField('teacher', e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span>Year</span>
+                    <input value={cover.year} onChange={(e) => setCoverField('year', e.target.value)} />
+                  </label>
+                </div>
+                <div className="toggles design-toggles">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cover.nameAndId}
+                      onChange={(e) => setCoverField('nameAndId', e.target.checked)}
+                    />
+                    Name and ID lines for the student
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={useFigures}
+                      onChange={(e) => setUseFigures(e.target.checked)}
+                    />
+                    Use pictures from the file (otherwise a drawn triangle)
+                  </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={cover.winter}
+                      onChange={(e) => setCoverField('winter', e.target.checked)}
+                    />
+                    Winter decoration (snow and trees)
+                  </label>
+                </div>
+              </div>
+              <figure className="design-cover-preview">
+                <canvas ref={coverCanvasRef} aria-label="Front cover preview" />
+                <figcaption className="hint">
+                  {coverItem ? `Cover for “${coverItem.name}”` : 'Example cover'}
+                </figcaption>
+              </figure>
+            </div>
+          )}
+        </section>
+
+        {items.length > 0 && (
+          <section className="panel queue">
+            <h2>Files · {items.length}</h2>
+            <ul className="card-list design-list">
+              {items.map((item) => (
+                <li key={item.id} data-selected={item.id === selectedId}>
+                  <button
+                    type="button"
+                    className="design-file"
+                    onClick={() => setSelectedId(item.id)}
+                    aria-label={`Preview ${item.name}`}
+                  >
+                    PDF
+                  </button>
+                  <div className="meta">
+                    <strong>{item.name}</strong>
+                    <span>
+                      {item.status === 'error'
+                        ? item.error
+                        : item.status === 'working'
+                          ? `Designing page ${item.progress?.done ?? 0} of ${item.progress?.total || item.pages || '…'}`
+                          : item.status === 'done'
+                            ? `${item.pages} A4 pages · ${formatSize(item.resultSize ?? 0)} · ready`
+                            : item.pages === null
+                              ? 'Reading…'
+                              : `${item.pages} page${item.pages === 1 ? '' : 's'} · ${formatSize(item.file.size)}`}
+                    </span>
+                  </div>
+                  <div className="design-row-actions">
+                    {item.status === 'done' && (
+                      <button type="button" className="btn primary" onClick={() => download(item)}>
+                        Download
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="danger-text design-remove"
+                      onClick={() => removeItem(item.id)}
+                      disabled={busy}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        <section className="panel preview">
+          <h2>Preview{selected ? ` · ${selected.name}` : ''}</h2>
+          {selected?.resultUrl ? (
+            <iframe className="design-preview" src={selected.resultUrl} title={`${selected.name} preview`} />
+          ) : (
+            <p className="empty">
+              {items.length
+                ? 'Press Design to see the pages with the background.'
+                : 'Add a PDF to start.'}
+            </p>
+          )}
+        </section>
+      </div>
+    </div>
+  )
+}

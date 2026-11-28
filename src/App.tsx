@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import type { AppTab } from './AppTabs'
 import BulkIds from './BulkIds'
+import PageDesign from './PageDesign'
 import PrintSheets from './PrintSheets'
 import PrivateLife from './PrivateLife'
 import './App.css'
@@ -10,6 +11,10 @@ export default function App() {
 
   if (tab === 'bulk') {
     return <BulkIds tab={tab} onTab={setTab} />
+  }
+
+  if (tab === 'design') {
+    return <PageDesign tab={tab} onTab={setTab} />
   }
 
   if (tab === 'private') {
