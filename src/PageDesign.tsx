@@ -15,7 +15,6 @@ import {
   folderFor,
   loadCloudFiles,
   removeFiles,
-  removeResult,
   saveSettings,
   uploadOriginal,
   uploadResult,
@@ -92,6 +91,10 @@ type PdfItem = {
   cloudError?: string
   /** The designed result is saved online too. */
   resultOnline?: boolean
+  /** Pages of the designed result. */
+  resultPages?: number
+  /** Options changed since the last design: the old result is kept until it is designed again. */
+  stale?: boolean
 }
 
 type CoverText = Pick<CoverSettings, 'kicker' | 'title' | 'subtitle' | 'topics'>
@@ -215,8 +218,8 @@ function settingsOf(item: PdfItem): CloudSettings {
     coverText: item.coverText,
     artSet: item.artSet,
     result:
-      item.status === 'done' && item.resultOnline && item.pages && item.resultSize
-        ? { pages: item.pages, size: item.resultSize, label: item.resultLabel ?? 'Light' }
+      item.resultUrl && item.resultOnline && item.resultPages && item.resultSize
+        ? { pages: item.resultPages, size: item.resultSize, label: item.resultLabel ?? 'Light', stale: Boolean(item.stale) }
         : undefined,
   }
 }
@@ -468,6 +471,27 @@ export default function PageDesign({
     }
   }
 
+  /** Copies or sides changed; a file already marked as printed updates its balance entry too. */
+  function changePrint(item: PdfItem, next: { copies?: number; sides?: PrintSides }) {
+    patch(item.id, next)
+    if (item.jobId) editJob(item.jobId, next)
+  }
+
+  function editJob(id: string, next: { copies?: number; sides?: PrintSides }) {
+    updateJobs((jobs) =>
+      jobs.map((job) => {
+        if (job.id !== id) return job
+        const copies = next.copies ?? job.copies
+        const sides = next.sides ?? job.sides
+        const { sheets, pricePerSheet, cost } = printCost(job.pages, sides, copies, ledger.prices)
+        // A paid job that now costs more goes back to unpaid, so the extra shows as due.
+        const stillPaid = job.paid && cost <= job.cost
+        return { ...job, copies, sides, sheets, pricePerSheet, cost, paid: stillPaid, paidAt: stillPaid ? job.paidAt : undefined }
+      }),
+    )
+    setItems((prev) => prev.map((item) => (item.jobId === id ? { ...item, ...next } : item)))
+  }
+
   function setJobPaid(id: string, paid: boolean) {
     const now = new Date().toISOString()
     updateJobs((jobs) => jobs.map((job) => (job.id === id ? { ...job, paid, paidAt: paid ? now : undefined } : job)))
@@ -547,16 +571,19 @@ export default function PageDesign({
         .filter((f) => !known.has(f.id))
         .map((f): PdfItem => {
           const resultUrl = f.resultBlob ? URL.createObjectURL(f.resultBlob) : undefined
+          const current = Boolean(resultUrl && f.result && !f.result.stale)
           const item: PdfItem = {
             id: f.id,
             name: f.name,
             file: f.file,
             uploadedAt: f.uploadedAt,
             sourcePages: f.sourcePages,
-            pages: f.result ? f.result.pages : f.sourcePages,
-            status: resultUrl ? 'done' : 'ready',
+            pages: current && f.result ? f.result.pages : f.sourcePages,
+            status: current ? 'done' : 'ready',
             resultUrl,
             resultSize: f.result?.size,
+            resultPages: f.result?.pages,
+            stale: Boolean(resultUrl) && !current,
             resultLabel: f.result?.label,
             resultOnline: Boolean(resultUrl),
             sides: f.sides,
@@ -597,12 +624,9 @@ export default function PageDesign({
       settingsTimers.current.set(
         item.id,
         window.setTimeout(() => {
-          const hadResult = before ? Boolean((JSON.parse(before) as CloudSettings).result) : false
           savedSettingsRef.current.set(item.id, json)
-          const work = hadResult && !next.result ? removeResult(folder, item.id) : Promise.resolve()
-          void work
-            .then(() => saveSettings(folder, next))
-            .catch(() => savedSettingsRef.current.delete(item.id))
+          // The designed file stays online for the full 24 hours; designing again overwrites it.
+          void saveSettings(folder, next).catch(() => savedSettingsRef.current.delete(item.id))
         }, 800),
       )
     }
@@ -617,17 +641,7 @@ export default function PageDesign({
     setItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item
-        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
-        return {
-          ...item,
-          coverText: next,
-          status: item.status === 'error' ? item.status : 'ready',
-          pages: item.sourcePages ?? item.pages,
-          resultUrl: undefined,
-          resultSize: undefined,
-          resultOnline: false,
-          progress: undefined,
-        }
+        return { ...outOfDate(item), coverText: next }
       }),
     )
   }
@@ -637,17 +651,7 @@ export default function PageDesign({
     setItems((prev) =>
       prev.map((item) => {
         if (item.id !== id) return item
-        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
-        return {
-          ...item,
-          artSet: ((item.artSet ?? 0) + 1) % artSetCount(item, useHook),
-          status: item.status === 'error' ? item.status : 'ready',
-          pages: item.sourcePages ?? item.pages,
-          resultUrl: undefined,
-          resultSize: undefined,
-          resultOnline: false,
-          progress: undefined,
-        }
+        return { ...outOfDate(item), artSet: ((item.artSet ?? 0) + 1) % artSetCount(item, useHook) }
       }),
     )
   }
@@ -666,23 +670,20 @@ export default function PageDesign({
     setItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...next } : item)))
   }
 
+  /** The file needs designing again; its last design stays downloadable until then. */
+  function outOfDate(item: PdfItem): PdfItem {
+    if (item.status === 'error') return item
+    return {
+      ...item,
+      status: 'ready',
+      pages: item.sourcePages ?? item.pages,
+      stale: Boolean(item.resultUrl),
+      progress: undefined,
+    }
+  }
+
   function resetResults() {
-    setItems((prev) =>
-      prev.map((item) => {
-        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl)
-        return item.status === 'error'
-          ? item
-          : {
-              ...item,
-              status: 'ready',
-              pages: item.sourcePages ?? item.pages,
-              resultUrl: undefined,
-              resultSize: undefined,
-              resultOnline: false,
-              progress: undefined,
-            }
-      }),
-    )
+    setItems((prev) => prev.map(outOfDate))
   }
 
   async function addFiles(list: FileList | File[] | null) {
@@ -816,10 +817,14 @@ export default function PageDesign({
             onProgress: (done, total) => patch(item.id, { progress: { done, total } }),
           })
           const blob = new Blob([result.bytes as BlobPart], { type: 'application/pdf' })
+          const oldUrl = itemsRef.current.find((it) => it.id === item.id)?.resultUrl
+          if (oldUrl) URL.revokeObjectURL(oldUrl)
           patch(item.id, {
             status: 'done',
             resultUrl: URL.createObjectURL(blob),
             resultSize: blob.size,
+            resultPages: result.pages,
+            stale: false,
             pages: result.pages,
             resultLabel: BACKGROUNDS[theme].label,
             resultOnline: false,
@@ -1234,13 +1239,15 @@ export default function PageDesign({
                           ? `Designing page ${item.progress?.done ?? 0} of ${item.progress?.total || item.pages || '…'}`
                           : item.status === 'done'
                             ? `${item.pages} A4 pages · ${formatSize(item.resultSize ?? 0)} · ready`
-                            : item.pages === null
+                            : item.stale
+                              ? `${item.resultPages} A4 pages · last design kept · press Design to update it`
+                              : item.pages === null
                               ? 'Reading…'
                               : `${item.pages} page${item.pages === 1 ? '' : 's'} · ${formatSize(item.file.size)}`}
                     </span>
                     <span className="design-online" data-state={item.cloud ?? 'local'}>
                       {item.cloud === 'saved'
-                        ? `Online until ${keptUntil(item.uploadedAt)}${item.status === 'done' && !item.resultOnline && !item.cloudError ? ' · uploading designed file…' : ''}${item.cloudError ? ` · ${item.cloudError}` : ''}`
+                        ? `Online until ${keptUntil(item.uploadedAt)}${item.resultUrl ? (item.resultOnline ? ' · designed file saved online' : item.cloudError ? '' : ' · uploading designed file…') : ''}${item.cloudError ? ` · ${item.cloudError}` : ''}`
                         : item.cloud === 'uploading'
                           ? 'Uploading to Supabase…'
                           : item.cloud === 'error'
@@ -1249,9 +1256,14 @@ export default function PageDesign({
                     </span>
                   </div>
                   <div className="design-row-actions">
-                    {item.status === 'done' && (
-                      <button type="button" className="btn primary" onClick={() => download(item)}>
-                        Download
+                    {item.resultUrl && item.status !== 'working' && (
+                      <button
+                        type="button"
+                        className={item.stale ? 'btn' : 'btn primary'}
+                        onClick={() => download(item)}
+                        title={item.stale ? 'The design from before the options changed' : undefined}
+                      >
+                        {item.stale ? 'Download last design' : 'Download'}
                       </button>
                     )}
                     {item.cloud === 'error' && online && (
@@ -1278,16 +1290,14 @@ export default function PageDesign({
                         step={1}
                         inputMode="numeric"
                         value={item.copies}
-                        disabled={Boolean(job)}
-                        onChange={(e) => patch(item.id, { copies: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
+                        onChange={(e) => changePrint(item, { copies: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
                       />
                     </label>
                     <label className="design-print-field">
                       Sides
                       <select
                         value={item.sides}
-                        disabled={Boolean(job)}
-                        onChange={(e) => patch(item.id, { sides: e.target.value as PrintSides })}
+                        onChange={(e) => changePrint(item, { sides: e.target.value as PrintSides })}
                       >
                         <option value="double">Two-sided ({formatEgp(ledger.prices.double)} / sheet)</option>
                         <option value="single">One-sided ({formatEgp(ledger.prices.single)} / sheet)</option>
@@ -1452,7 +1462,18 @@ export default function PageDesign({
                         <td className="print-file">{job.name}</td>
                         <td>{job.pages}</td>
                         <td>{job.sides === 'double' ? 'Two-sided' : 'One-sided'}</td>
-                        <td>{job.copies}</td>
+                        <td>
+                          <input
+                            className="print-copies"
+                            type="number"
+                            min={1}
+                            step={1}
+                            inputMode="numeric"
+                            aria-label={`${job.name} copies`}
+                            value={job.copies}
+                            onChange={(e) => editJob(job.id, { copies: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
+                          />
+                        </td>
                         <td>{job.sheets}</td>
                         <td className="print-money">{formatEgp(job.cost)}</td>
                         <td>

@@ -1788,3 +1788,13 @@ code {
 .design-online[data-state='error'] {
   color: #8a4b16 !important;
 }
+
+.print-table .print-copies {
+  width: 4.5em;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+  background: transparent;
+  color: inherit;
+}

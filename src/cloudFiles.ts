@@ -25,7 +25,7 @@ export type CloudSettings = {
   coverText?: { kicker: string; title: string; subtitle: string; topics: string }
   artSet?: number
   /** The designed result, when there is one. */
-  result?: { pages: number; size: number; label: string }
+  result?: { pages: number; size: number; label: string; stale?: boolean }
 }
 
 export type CloudFile = CloudSettings & { file: File; resultBlob?: Blob }
