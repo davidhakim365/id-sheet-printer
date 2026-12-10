@@ -52,9 +52,13 @@ export type QuizBlock = {
   right: number
   /** Blank space (or old answer lines) that followed it in the original, in points. */
   gap: number
+  /** One of several questions set side by side: cut to its own column. */
+  ownColumn?: boolean
+  /** The question's printed number and its box; it is covered and shown as a badge instead. */
+  number?: { text: string; left: number; right: number; top: number; bottom: number }
 }
 
-export type QuizPlan = { title: string; kicker: string; blocks: QuizBlock[] }
+export type QuizPlan = { title: string; kicker: string; subtitle?: string; blocks: QuizBlock[] }
 
 export type DesignResult = {
   bytes: Uint8Array
@@ -233,6 +237,8 @@ const QUIZ = {
   /** Lines at least: multiple choice gets room for the steps, other questions more. */
   minLines: { mcq: 2, written: 3 },
   header: 66,
+  /** Room at the left of each card for the question-number badge. */
+  badge: 24,
   gap: 7,
   padX: 10,
   padY: 7,
@@ -278,16 +284,21 @@ async function layoutQuiz(
   const blocks = plan.blocks
   // One column for all questions, so they line up and share one scale.
   const left = Math.min(...blocks.map((b) => b.left))
-  const right = Math.max(...blocks.map((b) => b.right))
+  // A question cut from a side-by-side pair counts by its own width.
+  const right = Math.max(...blocks.map((b) => (b.ownColumn ? left + (b.right - b.left) : b.right)))
   const embedded = await out.embedPages(
     blocks.map((b) => srcPages[b.page]),
-    blocks.map((b) => ({ left, right, bottom: b.bottom, top: b.top })),
+    blocks.map((b) =>
+      b.ownColumn
+        ? { left: b.left, right: b.right, bottom: b.bottom, top: b.top }
+        : { left, right, bottom: b.bottom, top: b.top },
+    ),
   )
   const colours = QUIZ.colours[theme]
   const bold = await out.embedFont(StandardFonts.HelveticaBold)
   const regular = await out.embedFont(StandardFonts.Helvetica)
 
-  const innerW = QA.w - 2 * QUIZ.padX - 6
+  const innerW = QA.w - 2 * QUIZ.padX - 6 - QUIZ.badge
   const widest = Math.min(QUIZ.maxScale, innerW / (right - left))
   const minAnswer = (b: QuizBlock) =>
     b.kind === 'heading' ? 0 : QUIZ.line * (b.mcq ? QUIZ.minLines.mcq : QUIZ.minLines.written) + 4
@@ -369,12 +380,25 @@ async function layoutQuiz(
       const h = x.contentH + 2 * QUIZ.padY + x.answer
       roundedBox(page, QA.x, x.y - h, QA.w, h, 7, colours)
       page.drawRectangle({ x: QA.x, y: x.y - h + 7, width: 3, height: h - 14, color: colours.accent })
-      page.drawPage(content, {
-        x: QA.x + QUIZ.padX + 6,
-        y: x.y - QUIZ.padY - x.contentH,
-        xScale: scale,
-        yScale: scale,
-      })
+      const cx = QA.x + QUIZ.padX + 6 + QUIZ.badge
+      const cy = x.y - QUIZ.padY - x.contentH
+      page.drawPage(content, { x: cx, y: cy, xScale: scale, yScale: scale })
+      if (b.number) {
+        // Cover the printed number and show it as a badge in the card's margin.
+        const n = b.number
+        const cropLeft = b.ownColumn ? b.left : left
+        page.drawRectangle({
+          x: cx + (n.left - cropLeft) * scale - 1.5,
+          y: cy + (n.bottom - b.bottom) * scale - 1.5,
+          width: (n.right - n.left) * scale + 3,
+          height: (n.top - n.bottom) * scale + 3,
+          color: rgb(1, 1, 1),
+        })
+        const size = 18
+        const bx = QA.x + QUIZ.padX + 4
+        const by = Math.min(x.y - QUIZ.padY - size, cy + ((n.top + n.bottom) / 2 - b.bottom) * scale - size / 2)
+        badge(page, bx, by, size, n.text, colours, bold)
+      }
       // Dashed answer lines, at real writing size.
       const lines = Math.floor((x.answer - 4) / QUIZ.line)
       const top = x.y - QUIZ.padY - x.contentH - 2
@@ -397,6 +421,16 @@ async function layoutQuiz(
 }
 
 type QuizColours = (typeof QUIZ.colours)['light']
+
+/** A rounded square in the accent colour with the question number in white. */
+function badge(page: PDFPage, x: number, y: number, size: number, text: string, c: QuizColours, font: PDFFont) {
+  const r = 5
+  const path = `M ${r} 0 H ${size - r} Q ${size} 0 ${size} ${r} V ${size - r} Q ${size} ${size} ${size - r} ${size} H ${r} Q 0 ${size} 0 ${size - r} V ${r} Q 0 0 ${r} 0 Z`
+  page.drawSvgPath(path, { x, y: y + size, color: c.accent })
+  const fontSize = text.length > 1 ? 9.5 : 10.5
+  const w = font.widthOfTextAtSize(text, fontSize)
+  page.drawText(text, { x: x + (size - w) / 2, y: y + (size - fontSize * 0.7) / 2, size: fontSize, font, color: rgb(1, 1, 1) })
+}
 
 function roundedBox(page: PDFPage, x: number, y: number, w: number, h: number, r: number, c: QuizColours) {
   // SVG paths in pdf-lib run downwards from the given point, so start at the top-left corner.
@@ -423,6 +457,15 @@ function drawQuizHeader(page: PDFPage, plan: QuizPlan, c: QuizColours, bold: PDF
   const title = winAnsi(plan.title) || 'Quiz'
   y -= 22
   page.drawText(title, { x, y, size: 21, font: bold, color: c.ink })
+  const subtitle = winAnsi(plan.subtitle ?? '')
+  if (subtitle) {
+    const size = 10
+    const sx = x + bold.widthOfTextAtSize(title, 21) + 14
+    const room = QA.x + QA.w - 4 - sx
+    if (regular.widthOfTextAtSize(subtitle, size) <= room) {
+      page.drawText(subtitle, { x: sx, y, size, font: regular, color: c.soft })
+    }
+  }
 
   // Name, ID and Mark on one row.
   const rowY = AREA.top - QUIZ.header + 12

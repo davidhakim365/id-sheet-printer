@@ -10,7 +10,30 @@ export const QUIZ_MAX_PAGES = 2
 const QUIZ_WORD = /\b(quiz|exam|test)\b|كويز|امتحان|اختبار/i
 const RENDER_SCALE = 1.5
 
-type Line = { text: string; x0: number; x1: number; top: number; bottom: number; size: number }
+type Line = {
+  text: string
+  x0: number
+  x1: number
+  top: number
+  bottom: number
+  size: number
+  /** Where more question numbers start on the same line, for questions set side by side. */
+  cols?: number[]
+  /** The question numbers printed on this line ("1." at the start, more for side-by-side questions). */
+  nums?: Num[]
+}
+
+/** A printed question number and where it sits, in points from the top-left corner. */
+type Num = { text: string; x0: number; x1: number; top: number; bottom: number }
+
+/** The number at the start of a piece of text, with the share of the piece's width it takes. */
+function numberIn(part: Line, pattern: RegExp): Num | null {
+  const m = part.text.match(pattern)
+  if (!m) return null
+  const digits = m[0].match(/\d+/)?.[0] ?? ''
+  const share = part.text.length ? m[0].trimEnd().length / part.text.length : 1
+  return { text: digits, x0: part.x0, x1: part.x0 + (part.x1 - part.x0) * share, top: part.top, bottom: part.bottom }
+}
 
 /** Whether a file name says it is a quiz. */
 export function namedLikeQuiz(name: string) {
@@ -32,8 +55,16 @@ export async function measureQuiz(data: ArrayBuffer, fileName: string): Promise<
     if (pages.some((p) => p.rotate % 360 !== 0)) return null
 
     const lines = await Promise.all(pages.map(pageLines))
-    const firstTop = lines[0].find((l) => l.top < pageHeight(pages[0]) * 0.2)
-    const sourceTitle = firstTop && QUIZ_WORD.test(firstTop.text) ? firstTop.text : ''
+    const top = lines[0].filter((l) => l.top < pageHeight(pages[0]) * 0.22)
+    const titleAt = top.findIndex((l) => QUIZ_WORD.test(l.text) && l.text.length < 50)
+    const sourceTitle = titleAt >= 0 ? top[titleAt].text : ''
+    // A short line above the title is usually the grade ("Prep 1 Mathematics"); one below, the topic.
+    const above = titleAt > 0 && top[titleAt - 1].text.length <= 40 ? top[titleAt - 1].text : ''
+    const below = top[titleAt + 1]
+    const subtitle =
+      titleAt >= 0 && below && !NAME_LINE.test(below.text) && below.text.length <= 60 && !QUESTION_START.test(below.text)
+        ? below.text
+        : ''
     if (!namedLikeQuiz(fileName) && !sourceTitle) return null
 
     const blocks: QuizBlock[] = []
@@ -43,7 +74,11 @@ export async function measureQuiz(data: ArrayBuffer, fileName: string): Promise<
     const questions = blocks.filter((b) => b.kind === 'question')
     if (questions.length < 2) return null
 
-    return { title: quizTitle(fileName, sourceTitle), kicker: kickerFrom(sourceTitle), blocks }
+    // A time ("15-20 minutes") on the title line goes with the topic.
+    const time = sourceTitle.match(TIME)?.[0] ?? ''
+    const kicker = [above, kickerFrom(sourceTitle.replace(TIME, ''))].filter(Boolean).join(' · ')
+    const sub = [subtitle, time].filter(Boolean).join(' · ')
+    return { title: quizTitle(fileName, sourceTitle.replace(TIME, '').trim()), kicker, subtitle: sub, blocks }
   } finally {
     await task.destroy()
   }
@@ -82,19 +117,32 @@ async function pageLines(page: PDFPageProxy): Promise<Line[]> {
       // Join the pieces from left to right.
       let text = ''
       let x1 = -Infinity
+      const cols: number[] = []
+      const nums: Num[] = []
       for (const part of parts.sort((a, b) => a.x0 - b.x0)) {
+        if (!text) {
+          const first = numberIn(part, QUESTION_START)
+          if (first) nums.push(first)
+        } else if (part.x0 > r.x0 + 60 && SIDE_NUMBER.test(part.text) && part.x0 - x1 > 4) {
+          cols.push(part.x0)
+          const side = numberIn(part, SIDE_NUMBER)
+          if (side) nums.push(side)
+        }
         text += (text && part.x0 - x1 > 1 ? ' ' : '') + part.text
         x1 = part.x1
       }
-      return { ...r, text: text.replace(/\s+/g, ' ').trim() }
+      return { ...r, text: text.replace(/\s+/g, ' ').trim(), cols, nums }
     })
     .sort((a, b) => a.top - b.top)
 }
 
+const SIDE_NUMBER = /^\(?\d{1,2}\s*[.)](\s|$)/
 const QUESTION_START = /^\(?\d{1,2}\s*[.)-]\s*/
 const HEADING_WORDS = /^([a-e][.)]\s*)?(part|section|multiple|choose|written|response|show your|answer the|essay|questions?)\b/i
 const NAME_LINE = /\b(name|student)\b/i
 const PAGE_NUMBER = /^(page\s*)?\d{1,3}(\s*(of|\/)\s*\d{1,3})?$/i
+const TIME = /\d{1,3}\s*([-–]\s*\d{1,3}\s*)?(min(ute)?s?|mins?)\b/i
+const FOOTER = /\b\d{1,2}\s*(of|\/)\s*\d{1,2}\s*$|turn over|\bpage\s*\d/i
 const CHOICE = /(?:^|\s|\))\(?([a-dA-D])\s*[.)]\s*\S/g
 
 async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], sourceTitle: string): Promise<QuizBlock[]> {
@@ -109,10 +157,11 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
     const isTitle = (sourceTitle && line.text === sourceTitle) || (QUIZ_WORD.test(line.text) && line.text.length < 50)
     if (isTitle || NAME_LINE.test(line.text)) headerBottom = line.bottom + 2
   }
-  // Footer: a page number near the bottom, and anything under it.
+  // Footer: a page number ("2", "1 of 2", "Turn over…") near the bottom, and anything under it.
   let footerTop = height
   for (const line of lines) {
-    if (line.top > height * 0.88 && PAGE_NUMBER.test(line.text)) footerTop = Math.min(footerTop, line.top - 2)
+    if (line.top > height * 0.88 && (PAGE_NUMBER.test(line.text) || FOOTER.test(line.text)))
+      footerTop = Math.min(footerTop, line.top - 2)
   }
   const body = lines.filter((l) => l.top >= headerBottom && l.bottom <= footerTop)
   if (!body.length) return []
@@ -121,7 +170,8 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
   const sizes = body.map((l) => l.size).sort((a, b) => a - b)
   const bodySize = sizes[Math.floor(sizes.length / 2)]
 
-  type Start = { top: number; kind: 'heading' | 'question' }
+  type Start = { top: number; kind: 'heading' | 'question'; cols?: number[]; nums?: Num[] }
+
   const starts: Start[] = []
   for (const line of body) {
     const atMargin = line.x0 <= minX + 30
@@ -131,7 +181,7 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
       const above = body.filter(
         (l) => l !== line && l.top < line.top && l.bottom > line.top - line.size * 0.6 && l.x0 > line.x0 + 4,
       )
-      starts.push({ top: Math.min(line.top, ...above.map((l) => l.top)), kind: 'question' })
+      starts.push({ top: Math.min(line.top, ...above.map((l) => l.top)), kind: 'question', cols: line.cols, nums: line.nums })
     } else if (
       line.text.length <= 60 &&
       countChoices(line.text) < 2 &&
@@ -162,13 +212,34 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
   }
 
   const px = (pt: number) => Math.round(pt * RENDER_SCALE)
-  const regions: { from: number; to: number; kind: 'heading' | 'question' }[] = []
+  const inkRow = (y: number) => {
+    for (let x = 0; x < W; x += 1) if (ink(x, y)) return true
+    return false
+  }
+  // A question's picture or figure can reach above its number: move each start up to the blank row above.
+  for (const s of starts) {
+    let y = px(s.top)
+    const limit = Math.max(px(headerBottom), y - px(30))
+    while (y > limit && inkRow(y)) y -= 1
+    s.top = y / RENDER_SCALE
+  }
+  type Region = { from: number; to: number; kind: 'heading' | 'question'; x0?: number; x1?: number; num?: Num }
+  const regions: Region[] = []
   const firstStart = starts.length ? starts[0].top : footerTop
   // Something before the first numbered line (the rest of a question from the page before).
   if (firstStart - headerBottom > 12) regions.push({ from: headerBottom, to: firstStart - 2, kind: 'question' })
   starts.forEach((s, i) => {
     const next = i + 1 < starts.length ? starts[i + 1].top - 2 : footerTop
-    regions.push({ from: Math.max(headerBottom, s.top - 3), to: next, kind: s.kind })
+    const from = Math.max(headerBottom, s.top - 3)
+    if (!s.cols?.length) {
+      regions.push({ from, to: next, kind: s.kind, num: s.nums?.[0] })
+      return
+    }
+    // Questions side by side: one block per question, each with its own column.
+    const edges = [0, ...s.cols.map((c) => c - 4), width]
+    for (let c = 0; c + 1 < edges.length; c += 1) {
+      regions.push({ from, to: next, kind: 'question', x0: edges[c], x1: edges[c + 1], num: s.nums?.[c] })
+    }
   })
 
   const out: QuizBlock[] = []
@@ -176,10 +247,12 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
     const y0 = Math.max(0, px(region.from))
     const y1 = Math.min(H - 1, px(region.to))
     if (y1 - y0 < 4) continue
+    const xa = region.x0 === undefined ? 0 : Math.max(0, px(region.x0))
+    const xb = region.x1 === undefined ? W : Math.min(W, px(region.x1))
     const rowInk = new Uint32Array(y1 - y0 + 1)
     for (let y = y0; y <= y1; y += 1) {
       let c = 0
-      for (let x = 0; x < W; x += 1) if (ink(x, y)) c += 1
+      for (let x = xa; x < xb; x += 1) if (ink(x, y)) c += 1
       rowInk[y - y0] = c
     }
     // Runs of inked rows. A thin, wide run is a ruled line (an old answer line or a divider).
@@ -197,7 +270,7 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
         end += 1
       }
       const thin = end - y <= 6
-      if (!(thin && widest > W * 0.15)) content.push([y, end - 1])
+      if (!(thin && widest > (xb - xa) * 0.15)) content.push([y, end - 1])
       y = end
     }
     if (!content.length) continue
@@ -207,7 +280,7 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
     let right = 0
     for (const [a, b] of content) {
       for (let yy = y0 + a; yy <= y0 + b; yy += 1) {
-        for (let x = 0; x < W; x += 1) {
+        for (let x = xa; x < xb; x += 1) {
           if (!ink(x, yy)) continue
           if (x < left) left = x
           if (x > right) right = x
@@ -216,8 +289,11 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
     }
     const text = body
       .filter((l) => l.top >= region.from - 1 && l.bottom <= region.to + 1)
+      .filter((l) => region.x0 === undefined || (l.x0 < (region.x1 ?? width) && l.x1 > region.x0))
       .map((l) => l.text)
       .join(' ')
+    // "Written questions continued" only made sense at a page break of the original.
+    if (region.kind === 'heading' && /continued/i.test(text)) continue
     const pad = 3
     const toPdfY = (py: number) => vy1 - py / RENDER_SCALE
     out.push({
@@ -229,6 +305,16 @@ async function pageBlocks(page: PDFPageProxy, pageIndex: number, lines: Line[], 
       left: Math.max(vx0, vx0 + left / RENDER_SCALE - pad),
       right: Math.min(vx0 + width, vx0 + (right + 1) / RENDER_SCALE + pad),
       gap: Math.max(0, (y1 - bottom) / RENDER_SCALE),
+      ownColumn: region.x0 !== undefined,
+      number: region.num
+        ? {
+            text: region.num.text,
+            left: vx0 + region.num.x0,
+            right: vx0 + region.num.x1,
+            top: vy1 - region.num.top,
+            bottom: vy1 - region.num.bottom,
+          }
+        : undefined,
     })
   }
   return out
