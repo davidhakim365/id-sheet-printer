@@ -93,11 +93,17 @@ type PdfItem = {
   resultOnline?: boolean
   /** Pages of the designed result. */
   resultPages?: number
+  /** The last design used the quiz layout. */
+  resultQuiz?: boolean
   /** Options changed since the last design: the old result is kept until it is designed again. */
   stale?: boolean
 }
 
 type CoverText = Pick<CoverSettings, 'kicker' | 'title' | 'subtitle' | 'topics'>
+
+/** Quizzes (by file name or their own title) of this many pages or fewer get the quiz layout. */
+const QUIZ_MAX_PAGES = 2
+const QUIZ_NAME = /\b(quiz|exam|test)\b|كويز|امتحان|اختبار/i
 
 const BACKGROUNDS: Record<PageTheme, { label: string; url: string }> = {
   light: { label: 'Light', url: lightBackgroundUrl },
@@ -193,6 +199,7 @@ type SavedOptions = {
   fitContent: boolean
   dropPageNumbers: boolean
   numberPages: boolean
+  quizLayout: boolean
 }
 
 /** Design options are remembered on this computer, so files restored from online match them. */
@@ -247,6 +254,7 @@ export default function PageDesign({
   const [fitContent, setFitContent] = useState(saved.fitContent ?? true)
   const [dropPageNumbers, setDropPageNumbers] = useState(saved.dropPageNumbers ?? true)
   const [numberPages, setNumberPages] = useState(saved.numberPages ?? true)
+  const [quizLayout, setQuizLayout] = useState(saved.quizLayout ?? true)
   const [busy, setBusy] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
@@ -327,6 +335,7 @@ export default function PageDesign({
     fitContent,
     dropPageNumbers,
     numberPages,
+    quizLayout,
   ])
   const lastOptionsKey = useRef(optionsKey)
   useEffect(() => {
@@ -437,6 +446,8 @@ export default function PageDesign({
   function printPages(item: PdfItem) {
     if (item.status === 'done' && item.pages) return item.pages
     const source = item.sourcePages ?? item.pages ?? 0
+    // A quiz keeps to its two pages and gets no cover.
+    if (quizLayout && source > 0 && source <= QUIZ_MAX_PAGES && QUIZ_NAME.test(item.name.replace(/_/g, " "))) return source
     return source + (coverOn && !replaceFirst ? 1 : 0)
   }
 
@@ -539,12 +550,13 @@ export default function PageDesign({
         fitContent,
         dropPageNumbers,
         numberPages,
+        quizLayout,
       }
       localStorage.setItem(OPTIONS_STORAGE_KEY, JSON.stringify(value))
     } catch {
       // Not saved; the defaults come back next time.
     }
-  }, [theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook, fitContent, dropPageNumbers, numberPages])
+  }, [theme, watermark, removeWhiteBox, coverOn, replaceFirst, cover, useFigures, useHook, fitContent, dropPageNumbers, numberPages, quizLayout])
 
   /** Uploads a file that is not online yet (new, or added before the passcode was typed). */
   async function putOnline(item: PdfItem) {
@@ -790,7 +802,15 @@ export default function PageDesign({
         patch(item.id, { status: 'working', progress: { done: 0, total: item.pages ?? 0 } })
         try {
           const bytes = await item.file.arrayBuffer()
-          const contentBoxes =
+          const quizPlan =
+            quizLayout && (item.sourcePages ?? Infinity) <= QUIZ_MAX_PAGES
+              ? await import('./quizLayout')
+                  .then(({ measureQuiz }) => measureQuiz(bytes, item.file.name))
+                  .catch(() => null)
+              : null
+          const contentBoxes = quizPlan
+            ? undefined
+            : 
             fitContent || dropPageNumbers
               ? await import('./pageBounds')
                   .then(({ measurePages }) => measurePages(bytes, { fit: fitContent, dropPageNumbers }))
@@ -802,7 +822,8 @@ export default function PageDesign({
             pageNumbers: numberPages ? { theme } : null,
             watermark: mark,
             removeWhiteBox,
-            cover: coverOn
+            quiz: quizPlan ? { plan: quizPlan, theme } : null,
+            cover: coverOn && !quizPlan
               ? {
                   jpeg: await renderCoverJpeg(
                     theme,
@@ -827,6 +848,7 @@ export default function PageDesign({
             stale: false,
             pages: result.pages,
             resultLabel: BACKGROUNDS[theme].label,
+            resultQuiz: Boolean(quizPlan),
             resultOnline: false,
           })
           const folder = folderRef.current
@@ -985,6 +1007,10 @@ export default function PageDesign({
               <label>
                 <input type="checkbox" checked={numberPages} onChange={(e) => setNumberPages(e.target.checked)} />
                 Number the pages next to the year (&ldquo;Page 5 | 2027&rdquo;)
+              </label>
+              <label>
+                <input type="checkbox" checked={quizLayout} onChange={(e) => setQuizLayout(e.target.checked)} />
+                Quiz layout for quizzes of 1&ndash;2 pages (question cards, Name / ID / Mark, answer lines; no cover)
               </label>
             </div>
           </div>
@@ -1238,7 +1264,7 @@ export default function PageDesign({
                         : item.status === 'working'
                           ? `Designing page ${item.progress?.done ?? 0} of ${item.progress?.total || item.pages || '…'}`
                           : item.status === 'done'
-                            ? `${item.pages} A4 pages · ${formatSize(item.resultSize ?? 0)} · ready`
+                            ? `${item.pages} A4 pages · ${formatSize(item.resultSize ?? 0)}${item.resultQuiz ? ' · quiz layout' : ''} · ready`
                             : item.stale
                               ? `${item.resultPages} A4 pages · last design kept · press Design to update it`
                               : item.pages === null

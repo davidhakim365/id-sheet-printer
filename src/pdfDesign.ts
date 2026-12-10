@@ -10,7 +10,10 @@ import {
   decodePDFRawStream,
   rgb,
   type PDFContext,
+  type PDFFont,
+  type PDFImage,
   type PDFObject,
+  type PDFPage,
 } from 'pdf-lib'
 
 export type PageTheme = 'light' | 'dark'
@@ -32,8 +35,26 @@ export type DesignOptions = {
   contentBoxes?: (ContentBox | null)[]
   /** Print "Page N" in the footer, left of the template's year. */
   pageNumbers?: { theme: PageTheme } | null
+  /** A quiz cut into questions: laid out again on two pages with answer lines (no cover). */
+  quiz?: { plan: QuizPlan; theme: PageTheme } | null
   onProgress?: (done: number, total: number) => void
 }
+
+/** One part of a quiz: a section heading or a question, in PDF units of its source page. */
+export type QuizBlock = {
+  kind: 'heading' | 'question'
+  /** A multiple-choice question (it still gets lines for the steps). */
+  mcq: boolean
+  page: number
+  top: number
+  bottom: number
+  left: number
+  right: number
+  /** Blank space (or old answer lines) that followed it in the original, in points. */
+  gap: number
+}
+
+export type QuizPlan = { title: string; kicker: string; blocks: QuizBlock[] }
 
 export type DesignResult = {
   bytes: Uint8Array
@@ -92,6 +113,15 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
   const out = await PDFDocument.create()
   const background = await out.embedJpg(options.background)
   const watermark = options.watermark ? await out.embedPng(options.watermark) : null
+
+  if (options.quiz) {
+    await layoutQuiz(out, srcPages, options.quiz.plan, options.quiz.theme, background, watermark, options)
+    out.setTitle(options.quiz.plan.title)
+    out.setProducer('Tayeh Design and Print')
+    const bytes = await out.save({ useObjectStreams: true })
+    return { bytes, pages: out.getPageCount(), whiteBoxesRemoved }
+  }
+
   const firstKept = options.cover?.replaceFirstPage && srcPages.length > 1 ? 1 : 0
   const keptPages = srcPages.slice(firstKept)
   const boxes = keptPages.map((page, i) => usableBox(options.contentBoxes?.[firstKept + i], page.getSize()))
@@ -120,19 +150,7 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
 
   embedded.forEach((content, index) => {
     const page = out.addPage([A4.width, A4.height])
-    page.drawImage(background, { x: 0, y: 0, width: A4.width, height: A4.height })
-
-    if (watermark) {
-      const w = WATERMARK_WIDTH
-      const h = (w * watermark.height) / watermark.width
-      page.drawImage(watermark, {
-        x: areaX + (areaW - w) / 2,
-        y: areaY + (areaH - h) / 2,
-        width: w,
-        height: h,
-        opacity: WATERMARK_OPACITY,
-      })
-    }
+    decoratePage(page, background, watermark)
 
     const box = boxes[index]
     const full = keptPages[index].getSize()
@@ -149,24 +167,7 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
     })
 
     if (options.pageNumbers && numberFont && labelFont) {
-      const n = String(out.getPageCount())
-      const size = (PAGE_NUMBER.capHeight * A4.height) / 0.72
-      const labelSize = size * 0.62
-      const colour = PAGE_NUMBER.colour[options.pageNumbers.theme]
-      const right = PAGE_NUMBER.right * A4.width
-      const baseline = A4.height - PAGE_NUMBER.baseline * A4.height
-      const numberWidth = numberFont.widthOfTextAtSize(n, size)
-      const label = 'Page'
-      const labelWidth = labelFont.widthOfTextAtSize(label, labelSize)
-      page.drawText(n, { x: right - numberWidth, y: baseline, size, font: numberFont, color: colour })
-      page.drawText(label, {
-        x: right - numberWidth - labelWidth - size * 0.25,
-        y: baseline,
-        size: labelSize,
-        font: labelFont,
-        color: colour,
-        opacity: 0.85,
-      })
+      drawPageNumber(page, out.getPageCount(), options.pageNumbers.theme, numberFont, labelFont)
     }
     options.onProgress?.(index + 1, embedded.length)
   })
@@ -175,6 +176,280 @@ export async function designPdf(source: ArrayBuffer, options: DesignOptions): Pr
   out.setProducer('Tayeh Design and Print')
   const bytes = await out.save({ useObjectStreams: true })
   return { bytes, pages: out.getPageCount(), whiteBoxesRemoved }
+}
+
+const AREA = {
+  x: SAFE_AREA.left * A4.width,
+  w: (SAFE_AREA.right - SAFE_AREA.left) * A4.width,
+  top: A4.height - SAFE_AREA.top * A4.height,
+  h: (SAFE_AREA.bottom - SAFE_AREA.top) * A4.height,
+}
+
+/** Template background and the faint logo in the middle of the white area. */
+function decoratePage(page: PDFPage, background: PDFImage, watermark: PDFImage | null) {
+  page.drawImage(background, { x: 0, y: 0, width: A4.width, height: A4.height })
+  if (!watermark) return
+  const w = WATERMARK_WIDTH
+  const h = (w * watermark.height) / watermark.width
+  page.drawImage(watermark, {
+    x: AREA.x + (AREA.w - w) / 2,
+    y: AREA.top - AREA.h + (AREA.h - h) / 2,
+    width: w,
+    height: h,
+    opacity: WATERMARK_OPACITY,
+  })
+}
+
+function drawPageNumber(page: PDFPage, n: number, theme: PageTheme, numberFont: PDFFont, labelFont: PDFFont) {
+  const text = String(n)
+  const size = (PAGE_NUMBER.capHeight * A4.height) / 0.72
+  const labelSize = size * 0.62
+  const colour = PAGE_NUMBER.colour[theme]
+  const right = PAGE_NUMBER.right * A4.width
+  const baseline = A4.height - PAGE_NUMBER.baseline * A4.height
+  const numberWidth = numberFont.widthOfTextAtSize(text, size)
+  const label = 'Page'
+  const labelWidth = labelFont.widthOfTextAtSize(label, labelSize)
+  page.drawText(text, { x: right - numberWidth, y: baseline, size, font: numberFont, color: colour })
+  page.drawText(label, {
+    x: right - numberWidth - labelWidth - size * 0.25,
+    y: baseline,
+    size: labelSize,
+    font: labelFont,
+    color: colour,
+    opacity: 0.85,
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Quiz layout                                                         */
+/* ------------------------------------------------------------------ */
+
+const QUIZ = {
+  /** Pages a quiz is fitted into. */
+  pages: 2,
+  /** Space between answer lines, in points (real writing size, never scaled down). */
+  line: 20,
+  /** Lines at least: multiple choice gets room for the steps, other questions more. */
+  minLines: { mcq: 2, written: 3 },
+  header: 66,
+  gap: 7,
+  padX: 10,
+  padY: 7,
+  maxScale: 1.5,
+  minScale: 0.5,
+  colours: {
+    light: {
+      ink: rgb(0.086, 0.306, 0.498),
+      soft: rgb(0.39, 0.52, 0.66),
+      card: rgb(1, 1, 1),
+      cardOpacity: 0.72,
+      border: rgb(0.78, 0.85, 0.93),
+      line: rgb(0.55, 0.64, 0.74),
+      accent: rgb(0.2, 0.48, 0.85),
+    },
+    // The white writing area looks the same on the dark template, so the colours do too.
+    dark: {
+      ink: rgb(0.086, 0.306, 0.498),
+      soft: rgb(0.39, 0.52, 0.66),
+      card: rgb(1, 1, 1),
+      cardOpacity: 0.85,
+      border: rgb(0.72, 0.8, 0.9),
+      line: rgb(0.55, 0.64, 0.74),
+      accent: rgb(0.2, 0.48, 0.85),
+    },
+  },
+}
+
+/** The quiz column: inside the white area, clear of the dots on the template's left edge. */
+const QA = { x: AREA.x + 14, w: AREA.w - 20 }
+
+type Placed = { block: number; page: number; y: number; contentH: number; answer: number }
+
+async function layoutQuiz(
+  out: PDFDocument,
+  srcPages: PDFPage[],
+  plan: QuizPlan,
+  theme: PageTheme,
+  background: PDFImage,
+  watermark: PDFImage | null,
+  options: DesignOptions,
+) {
+  const blocks = plan.blocks
+  // One column for all questions, so they line up and share one scale.
+  const left = Math.min(...blocks.map((b) => b.left))
+  const right = Math.max(...blocks.map((b) => b.right))
+  const embedded = await out.embedPages(
+    blocks.map((b) => srcPages[b.page]),
+    blocks.map((b) => ({ left, right, bottom: b.bottom, top: b.top })),
+  )
+  const colours = QUIZ.colours[theme]
+  const bold = await out.embedFont(StandardFonts.HelveticaBold)
+  const regular = await out.embedFont(StandardFonts.Helvetica)
+
+  const innerW = QA.w - 2 * QUIZ.padX - 6
+  const widest = Math.min(QUIZ.maxScale, innerW / (right - left))
+  const minAnswer = (b: QuizBlock) =>
+    b.kind === 'heading' ? 0 : QUIZ.line * (b.mcq ? QUIZ.minLines.mcq : QUIZ.minLines.written) + 4
+  const frame = (b: QuizBlock) => (b.kind === 'heading' ? 2 : 2 * QUIZ.padY)
+
+  /** Places the blocks top to bottom at one scale; a heading never ends a page. */
+  function pack(scale: number): Placed[] {
+    const placed: Placed[] = []
+    let page = 0
+    let y = AREA.top - QUIZ.header
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      const contentH = (b.top - b.bottom) * scale
+      const need = contentH + frame(b) + minAnswer(b)
+      const floor = AREA.top - AREA.h
+      let keep = need
+      if (b.kind === 'heading' && i + 1 < blocks.length) {
+        const n = blocks[i + 1]
+        keep += QUIZ.gap + (n.top - n.bottom) * scale + frame(n) + minAnswer(n)
+      }
+      if (y - keep < floor && y < AREA.top - (page === 0 ? QUIZ.header : 0) - 1) {
+        page += 1
+        y = AREA.top
+      }
+      placed.push({ block: i, page, y, contentH, answer: minAnswer(b) })
+      y -= need + QUIZ.gap
+    }
+    return placed
+  }
+
+  let scale = widest
+  let placed = pack(scale)
+  while (placed[placed.length - 1].page >= QUIZ.pages && scale > QUIZ.minScale) {
+    scale *= 0.96
+    placed = pack(scale)
+  }
+  const pageCount = placed[placed.length - 1].page + 1
+
+  // Share the space left on each page out as more answer lines, more where the original left more room.
+  for (let p = 0; p < pageCount; p += 1) {
+    const onPage = placed.filter((x) => x.page === p)
+    const last = onPage[onPage.length - 1]
+    const lastB = blocks[last.block]
+    const used = AREA.top - (last.y - last.contentH - frame(lastB) - last.answer)
+    const spare = AREA.h - used
+    const questions = onPage.filter((x) => blocks[x.block].kind === 'question')
+    if (spare <= 0 || !questions.length) continue
+    const weights = questions.map((x) => {
+      const b = blocks[x.block]
+      return Math.max(0, b.gap * scale - x.answer) + (b.mcq ? QUIZ.line * 0.6 : QUIZ.line * 2)
+    })
+    const total = weights.reduce((a, w) => a + w, 0)
+    let shift = 0
+    for (const x of onPage) {
+      x.y -= shift
+      const qi = questions.indexOf(x)
+      if (qi < 0) continue
+      const extra = (spare * weights[qi]) / total
+      x.answer += extra
+      shift += extra
+    }
+  }
+
+  const pages: PDFPage[] = []
+  for (let p = 0; p < pageCount; p += 1) {
+    const page = out.addPage([A4.width, A4.height])
+    decoratePage(page, background, watermark)
+    pages.push(page)
+  }
+  drawQuizHeader(pages[0], plan, colours, bold, regular)
+
+  placed.forEach((x, i) => {
+    const b = blocks[x.block]
+    const page = pages[x.page]
+    const content = embedded[x.block]
+    if (b.kind === 'heading') {
+      page.drawPage(content, { x: QA.x + QUIZ.padX, y: x.y - 1 - x.contentH, xScale: scale, yScale: scale })
+    } else {
+      const h = x.contentH + 2 * QUIZ.padY + x.answer
+      roundedBox(page, QA.x, x.y - h, QA.w, h, 7, colours)
+      page.drawRectangle({ x: QA.x, y: x.y - h + 7, width: 3, height: h - 14, color: colours.accent })
+      page.drawPage(content, {
+        x: QA.x + QUIZ.padX + 6,
+        y: x.y - QUIZ.padY - x.contentH,
+        xScale: scale,
+        yScale: scale,
+      })
+      // Dashed answer lines, at real writing size.
+      const lines = Math.floor((x.answer - 4) / QUIZ.line)
+      const top = x.y - QUIZ.padY - x.contentH - 2
+      for (let n = 1; n <= lines; n += 1) {
+        const ly = top - n * QUIZ.line
+        page.drawLine({
+          start: { x: QA.x + QUIZ.padX + 6, y: ly },
+          end: { x: QA.x + QA.w - QUIZ.padX, y: ly },
+          thickness: 0.7,
+          color: colours.line,
+          dashArray: [4, 3],
+          opacity: 0.9,
+        })
+      }
+    }
+    options.onProgress?.(i + 1, placed.length)
+  })
+
+  if (options.pageNumbers) pages.forEach((page, i) => drawPageNumber(page, i + 1, theme, bold, regular))
+}
+
+type QuizColours = (typeof QUIZ.colours)['light']
+
+function roundedBox(page: PDFPage, x: number, y: number, w: number, h: number, r: number, c: QuizColours) {
+  // SVG paths in pdf-lib run downwards from the given point, so start at the top-left corner.
+  const path = `M ${r} 0 H ${w - r} Q ${w} 0 ${w} ${r} V ${h - r} Q ${w} ${h} ${w - r} ${h} H ${r} Q 0 ${h} 0 ${h - r} V ${r} Q 0 0 ${r} 0 Z`
+  page.drawSvgPath(path, {
+    x,
+    y: y + h,
+    color: c.card,
+    opacity: c.cardOpacity,
+    borderColor: c.border,
+    borderWidth: 0.8,
+    borderOpacity: 1,
+  })
+}
+
+function drawQuizHeader(page: PDFPage, plan: QuizPlan, c: QuizColours, bold: PDFFont, regular: PDFFont) {
+  const x = QA.x + 4
+  let y = AREA.top - 4
+  const kicker = winAnsi(plan.kicker).toUpperCase()
+  if (kicker) {
+    y -= 9
+    page.drawText(kicker.split('').join(' '), { x, y, size: 7.5, font: bold, color: c.soft })
+  }
+  const title = winAnsi(plan.title) || 'Quiz'
+  y -= 22
+  page.drawText(title, { x, y, size: 21, font: bold, color: c.ink })
+
+  // Name, ID and Mark on one row.
+  const rowY = AREA.top - QUIZ.header + 12
+  const fields: [string, number][] = [
+    ['Name', 0.52],
+    ['ID', 0.24],
+    ['Mark', 0.24],
+  ]
+  let fx = x
+  const total = QA.w - 8
+  for (const [label, share] of fields) {
+    const w = total * share
+    page.drawText(label, { x: fx, y: rowY, size: 9.5, font: bold, color: c.ink })
+    const lx = fx + bold.widthOfTextAtSize(label, 9.5) + 5
+    const end = fx + w - 14
+    page.drawLine({ start: { x: lx, y: rowY - 2 }, end: { x: end, y: rowY - 2 }, thickness: 0.8, color: c.line, dashArray: [4, 3] })
+    if (label === 'Mark') {
+      const slash = ' / '
+      page.drawText(slash, { x: end - 30, y: rowY, size: 9.5, font: regular, color: c.soft })
+    }
+    fx += w
+  }
+}
+
+/** The standard fonts only cover Western characters; leave out anything else. */
+function winAnsi(text: string) {
+  return text.replace(/[^\x20-\x7E\xA0-\xFF]/g, '').replace(/\s+/g, ' ').trim()
 }
 
 /** A content box worth using: inside the page and not tiny. Otherwise null (use the whole page). */
